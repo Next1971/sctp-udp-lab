@@ -75,11 +75,12 @@ for LOSS in 0.01 0.05 0.10; do
     RUN "$BIN/sctplab.exe" client -server 127.0.0.1:9898 -mode throughput -dir down -msgsize 1024 -duration 8s -out "$R" -label "loss$LOSS-msg1024"
     kill $E1 2>/dev/null
   fi
-  # QUIC
+  # QUIC (explicit -server through the emu: the Q() helper hardcodes the
+  # direct server address, which silently bypassed the emulator before)
   "$BIN/sctplab.exe" link-emu -listen 127.0.0.1:9795 -target "$QUIC" -loss "$LOSS" -delay 10ms -jitter 2ms > /dev/null 2>&1 &
   E2=$!
   sleep 1
-  RUN Q -mode throughput -dir down -msgsize 16384 -duration 8s -out "$R" -label "loss$LOSS"
+  RUN "$BIN/quicbench.exe" client -server 127.0.0.1:9795 -mode throughput -dir down -msgsize 16384 -duration 8s -out "$R" -label "loss$LOSS"
   kill $E2 2>/dev/null
   # raw UDP
   "$BIN/sctplab.exe" link-emu -listen 127.0.0.1:9794 -target "$UDPB" -loss "$LOSS" -delay 10ms -jitter 2ms > /dev/null 2>&1 &

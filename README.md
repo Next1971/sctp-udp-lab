@@ -9,70 +9,61 @@ userspace stack) is a viable backup transport: throughput, latency, behavior
 under packet loss, NAT traversal. Integration into the main project is a
 decision to be made **after** the WAN stage validates the loopback findings.
 
-## Current status (2026-12-19)
+## Current status (2026-12-19): WAN stage complete
 
-Loopback matrix complete: 27 runs across connect / throughput / latency /
-RTT-under-load / loss (1%, 5%, 10%) / NAT scenarios. Full data:
-[results/RESULTS.md](results/RESULTS.md).
+Stages: loopback matrix (27 runs, [results/RESULTS.md](results/RESULTS.md))
+→ loss analysis and config tuning ([docs/loss-analysis.md](docs/loss-analysis.md))
+→ fork experiments (with published errata, see
+[experiments/README.md](experiments/README.md)) → **WAN stage on a real
+VPS ↔ home-client path** ([docs/wan-results.md](docs/wan-results.md),
+`results/vps.jsonl`, 56 runs, every one byte-perfect).
 
-**What works:**
+**WAN headline numbers** — RTT ≈ 55 ms, 2.4 GHz Wi-Fi client behind a home
+NAT, downlink capacity ≈ 72 Mbps (steady UDP); Mbps, medians of 10–15 s runs:
 
-- Association setup over a single UDP port in ~4 ms; byte-perfect delivery
-  (delivered == sent) in **all 27 runs** — SCTP reliability holds.
-- Multistreaming confirmed: RTT probes run in the *same* association as a
-  305 Mbps bulk download — p50 1.65 ms, zero probe loss, no head-of-line
-  blocking between streams.
-- NAT: keepalive shorter than the NAT mapping timeout holds the mapping
-  indefinitely (0 reconnects in 40 s); a forced mapping drop is detected and
-  auto-reconnected in ~9 ms.
-- Clean-link throughput (loopback): 170–340 Mbps depending on message size
-  (1–64 KB), ~310 Mbps upload; comparable to QUIC (~360 Mbps) under the same
-  conditions.
-
-**Key finding — loss kills pion/sctp (and what actually fixes it):**
-
-| Loss | SCTP over UDP | + floor64K + rto200 | + CUBIC (same knobs) | QUIC (quic-go) |
+| Scenario (download) | SCTP stock | SCTP tuned ¹ | QUIC (quic-go, NewReno) | TCP (kernel, cubic) |
 |---|---|---|---|---|
-| 1% | 5.1 Mbps | — | 5.8-7.6 Mbps | 357 Mbps |
-| 5% | ~1 Mbps ¹ | **20.6 Mbps** | **20.7 Mbps** | 359 Mbps |
-| 10% | 0.4 Mbps ¹ | — | 0.8-1.0 Mbps ¹ | 363 Mbps |
+| clean path | 8.8 | 10.1 | 23.8 | 14.6 |
+| + 1 % loss | 2.1 | 8.7 | 4.4 | — |
+| + 5 % loss | 0.9 | 8.2 | 1.4 | — |
 
-¹ At 5-10% loss with the default 1 s RTO floor, 10 s runs are a heavy-tailed
-lottery (same-config spread up to ~6x). See the erratum in
-[experiments/README.md](experiments/README.md): the fork-era numbers first
-published here (~70 Mbps "CUBIC band") were a stale-server measurement
-artifact, corrected after re-measurement with verified isolation.
+¹ `-min-cwnd 65536 -rto-min 200`: the window never shrinks below 64 KB
+(≈ 8.7 Mbps at this RTT), i.e. it ignores congestion signals below the
+floor. Effective, but not congestion-friendly — backup mode only.
 
-Root cause and the tuning recipe are analyzed in depth in
-[docs/loss-analysis.md](docs/loss-analysis.md): the collapse comes from
-WebRTC-oriented congestion-control defaults (cwnd resets to 1×MTU on RTO,
-MTU-sized regrowth steps, 1000 ms RTO floor) — not from the TLR burst
-limiter, which a fork experiment
-([experiments/](experiments/README.md)) definitively ruled out. All tuning
-knobs (`-rto-min -ca-step -min-cwnd -fast-rtx-wnd -mtu`) are wired into both
-binaries; the tuning matrix is reproducible via `scripts/run_tuning.sh`
-(results in `results/RESULTS_TUNING.md`).
+**What works on the real path:** NAT traversal from a home NAT, handshake
+in 2 RTT (106 ms), byte-perfect delivery in all 56 runs, a 25 s keepalive
+holds the mapping (the NAT survived 90 s of silence), idle latency p50 56 ms.
 
-Beyond tuning, a local pion/sctp fork implements three structural
-experiments (`experiments/cc-fork.patch`, env-gated): an adaptive CA step,
-an RFC 9438 CUBIC port, and token-bucket pacing. Corrected measurements
-(see the erratum) show: **CUBIC speeds regrowth between cuts** (+36-40% at
-1% loss, +7-14% clean) but is **identical to stock once the window floor +
-sane RTO are applied** (20.7 vs 20.6 Mbps @5%); **pacing does not improve
-stock CC**. The genuine levers under loss are `-min-cwnd` and `-rto-min`;
-the hard limit is a recovery-machinery ceiling of ~20 Mbps at 5% loss
-(vs QUIC's 359 on the same path). Validated data:
-`results/clean-rerun.jsonl`, `results/ceiling.jsonl`; CUBIC went upstream
-as [pion/sctp#545](https://github.com/pion/sctp/pull/545) with corrected
-numbers.
+**What does not:** under loss stock SCTP sits exactly on the Reno (Mathis)
+bound; pacing — a plausible fix — was refuted on the real path (−40 % on the
+clean path, no gain under loss); SCTP's latency tail is heavier than QUIC's
+(p99 126 vs 69 ms idle, 608 ms under its own bulk stream); on the clean path
+it reaches 2.4× less than quic-go and ~12 % of the path capacity.
 
-**Implication for the main project:** a backup transport is typically switched
-to *because* the primary path has degraded. On degraded links pion/sctp is
-dramatically worse than the main project's existing QUIC transport. The
-remaining case for SCTP-over-UDP is a *clean but protocol-filtered* path where
-TCP is throttled/detected and a lightweight reliable userspace transport with
-multistreaming is needed. The WAN stage should confirm whether real-world links
-match the loopback loss profile.
+**Loopback findings that still stand:** reliability and multistreaming
+(RTT probes ride the same association as a bulk download); the collapse
+mechanism (cwnd resets to 1×MTU on RTO, one-MTU regrowth steps, 1 s RTO
+floor — RFC 9260 defaults tuned for WebRTC media); the TLR burst limiter is
+not the cause; `-min-cwnd` and `-rto-min` are the only knobs that matter
+under loss. Tuning matrix: `scripts/run_tuning.sh`.
+
+**Corrections published during the project** (each documented in place):
+
+1. Fork-era loopback numbers (~70 Mbps "CUBIC band", "pacing 44x") were a
+   stale-server measurement artifact.
+2. Loopback "QUIC under loss" rows (357–363 Mbps) were invalid: the QUIC
+   client bypassed the emulator (script bug, fixed).
+3. "quic-go runs Cubic" was wrong: stock quic-go uses NewReno (beta 0.7)
+   and exposes no congestion-control hook. All "QUIC" numbers here mean
+   quic-go with NewReno.
+
+**Implication for the main project:** keep QUIC as both primary and backup
+transport. On degraded paths the lever is congestion control on the QUIC
+side (a loss-tolerant controller such as BBR — not available in stock
+quic-go, not measured here), not adding SCTP. SCTP-over-UDP remains a
+candidate only for a *clean but protocol-filtered* path, in tuned-floor
+mode, if a non-QUIC wire image is ever needed.
 
 ## Architecture
 
@@ -144,12 +135,17 @@ idle latency; RTT under load; loss matrix 1/5/10% (SCTP vs QUIC vs raw UDP,
 all through the same link-emu); NAT (keepalive < expiry, forced mapping drop →
 reconnect, quiet mode, keepalive > expiry). All runs append JSONL records to
 `results/local.jsonl`; the report generator renders `results/RESULTS.md`.
+Note: the QUIC loss rows in the published `results/RESULTS.md` predate the
+emulator-bypass fix (correction 2 above) and are not valid loss data; the
+script is fixed but the local matrix was not re-run — the valid
+QUIC-under-loss data is from the WAN stage.
 
 ## WAN stage (VPS)
 
-Planned next; see [docs/vps-runbook.md](docs/vps-runbook.md): Linux VPS as
-the server, Windows client over a real internet path, iperf3 and netem for
-path baselines and controlled loss.
+Done — results and analysis in [docs/wan-results.md](docs/wan-results.md);
+server procedure (non-destructive deployment on a production host, ufw
+handling, cleanup verification) in [docs/vps-runbook.md](docs/vps-runbook.md);
+client matrix: `VPS=<host> bash scripts/run_vps.sh`.
 
 ## Technical notes
 

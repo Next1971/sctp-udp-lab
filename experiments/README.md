@@ -31,6 +31,29 @@ Validated results: `results/ceiling.jsonl` (knob sweeps) and
 Everything below cites only validated runs or the pre-fork matrices
 (original 27-run matrix, tuning matrix) which predate the contamination.
 
+## ⚠️ ERRATUM 2: loopback "QUIC under loss" rows were not under loss
+
+Found during the WAN stage. `scripts/run_local.sh` defined a helper with the
+direct QUIC server address hardcoded (`Q() { quicbench client -server $QUIC
+...; }`), and the loss loop called it without overriding `-server`. The QUIC
+client therefore connected **directly, bypassing the emulator**. The rows
+"QUIC 357 / 359 / 363 Mbps at 1 / 5 / 10 % loss" in `results/RESULTS.md`
+were QUIC on a clean loopback link (hence equal to its clean 374 Mbps). The
+SCTP and raw-UDP loopback rows used explicit emulator addresses and are
+valid. The script is fixed; the local matrix was not re-run. The only valid
+QUIC-under-loss data is the WAN stage (`docs/wan-results.md`): quic-go
+collapses under random loss too (4.4 Mbps @1 %, 1.4 Mbps @5 % at 55 ms RTT).
+
+## ⚠️ ERRATUM 3: quic-go's congestion control is NewReno, not Cubic
+
+Several earlier passages said "quic-go runs Cubic with pacing". Wrong:
+quic-go v0.48+ (v0.66 used here) has no public congestion-control hook and
+no Cubic; the stock controller is `NewRenoSender` with `renoBeta = 0.7`
+(`internal/ackhandler/sent_packet_handler.go` hardcodes it). Every "QUIC"
+number in this repo means **quic-go with NewReno**. A loss-tolerant
+controller (e.g. BBR, available in other QUIC stacks) was never measured and
+would likely change every under-loss comparison in QUIC's favour.
+
 ## Corrected results (MTU 1200, 16 KB messages, link-emu +10 ms ±2 ms, 10 s)
 
 Down direction; Mbps. "floor" = `-min-cwnd 65536`, "rto200" = `-rto-min 200`.
@@ -47,7 +70,9 @@ Down direction; Mbps. "floor" = `-min-cwnd 65536`, "rto200" = `-rto-min 200`.
 | CUBIC + floor + rto200          | — | **20.7** | — | — |
 | stock + floor + rto200          | — | **20.6** | — | — |
 | pacing (env, fork, stock CC)    | — | 0.5–1.6 ¹ | 0.75 | 313 |
-| QUIC (quic-go, same emu path)   | 357 | 359 | 363 | 374 |
+| QUIC (quic-go NewReno, clean loopback) ² | — | — | — | 374 |
+
+² The published loopback QUIC "loss" rows were an emulator bypass (erratum 2).
 
 ¹ 5-10% loss with the default 1 s RTO floor is a heavy-tailed lottery: one
   RTO backoff sequence dominates a 10 s run. Same-config spread up to ~6x
@@ -72,10 +97,10 @@ Down direction; Mbps. "floor" = `-min-cwnd 65536`, "rto200" = `-rto-min 200`.
   open does.
 - **A recovery-machinery ceiling sits at ~15-21 Mbps @5% loss** even with a
   forced 64-256 KB window (floor 64K: 15.6, floor 256K: 15.2, +rto200:
-  20.6-20.7). QUIC sustains 359 Mbps on the same emulated path — a ~17x
-  machinery gap (per-ack loss recovery, no 1 s RTO floor, no miss-indicator
-  latency, no ordered-stream reassembly stalls) that no congestion
-  controller closes.
+  20.6-20.7). (An earlier version of this bullet compared that against
+  "QUIC 359 Mbps on the same emulated path" — see erratum 2: QUIC was never
+  under loss on loopback. On the WAN path quic-go/NewReno also collapses
+  under loss, to 1.4 Mbps @5 %.)
 - cwnd telemetry: with a floor, cwnd stays exactly at the floor during loss
   runs (growth hooks fire rarely), and dynamic-window runs pin at 3-26 KB
   average — the window is the binding constraint at 5-10% loss, and cuts +

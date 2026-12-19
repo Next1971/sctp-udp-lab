@@ -1,124 +1,97 @@
-# VPS runbook — SCTP over UDP WAN stage
+# VPS runbook — WAN stage (executed 2026-12-19)
 
-Goal: validate SCTP-over-UDP on a real path (Windows client at home ↔
-Linux VPS with a public IP): throughput, RTT, behavior under loss, NAT.
+Goal: validate SCTP-over-UDP on a real path (Windows client at home ↔ Linux
+VPS): throughput, RTT, behavior under loss, NAT. Results:
+[wan-results.md](wan-results.md).
 
-> Status: not started yet — deliberately deferred until the loopback stage is
-> fully reviewed.
+The procedure below was designed for a VPS that runs **production services**
+(proxy servers, nginx, a bot) and must keep them untouched. Every step is
+additive and reversible, and cleanup is verified against a pre-test snapshot.
 
-## 1. VPS preparation
+## Safety protocol (used, and required for re-runs)
 
-Requirements: Linux x86-64, root, open UDP ports. Examples for Debian/Ubuntu.
+1. **Read-only reconnaissance first**: OS/kernel, SCTP availability
+   (`lsmod | grep sctp`, `modinfo sctp`), `ss -tulnp`, running services,
+   `ufw status verbose`, `tc qdisc show`, disk/memory, free ports.
+2. **No `tc`/netem on the main interface** — it would shape SSH and every
+   production flow. Loss is emulated client-side with `sctplab link-emu`.
+3. **ufw**: only `ufw status`, `ufw allow <port> comment 'sctp-udp-lab'`,
+   and the matching `ufw --force delete allow <port>` at the end. Never
+   `reset`, `disable`, `default ...`, or broad ranges. Snapshot
+   `ufw status numbered` before and diff (numbering ignored) after cleanup.
+4. **Separate directory** (`/opt/sctp-udp-lab`), **`nice -n 19`**, `nohup`,
+   one PID file per process; stop only by PID after checking the process
+   name (`ps -o comm=`) is a lab binary.
+5. No package installs, no `sysctl`, no `modprobe`, no systemd units for a
+   short test; `iperf3` was skipped (built-in TCP/UDP baselines used).
+6. Keep transfers short (10–15 s runs) and the total volume bounded; the
+   whole WAN matrix here moved ~0.8 GB.
+7. Measurement hygiene: unique local emulator port per run, server bind
+   check, telemetry sentinel on SCTP downloads; confirm the client is not
+   behind a VPN tunnel (`Find-NetRoute -RemoteIPAddress <vps>` on Windows).
 
-The server does not need Go — cross-compile locally:
+## 1. Build and upload
 
-```bash
-GOOS=linux GOARCH=amd64 go build -o bin/sctplab-linux ./cmd/sctplab
-GOOS=linux GOARCH=amd64 go build -o bin/quicbench-linux ./cmd/quicbench
-scp bin/sctplab-linux user@vps:~/sctplab
-scp bin/quicbench-linux user@vps:~/quicbench
-ssh user@vps 'chmod +x ~/sctplab ~/quicbench'
-```
-
-### Ports
-
-| Port | Service |
-|---|---|
-| UDP 9899 | sctplab server (SCTP over UDP) |
-| UDP 9798 | quicbench server |
-| UDP 9797 | bench-udp server |
-| TCP 9796 | bench-tcp server |
-| TCP 5201 | iperf3 server |
-
-```bash
-ufw allow 9899/udp 9798/udp 9797/udp 9796/tcp 5201/tcp
-```
-
-### systemd unit (`/etc/systemd/system/sctplab.service`)
-
-```ini
-[Unit]
-Description=sctplab server (SCTP over UDP)
-After=network.target
-
-[Service]
-ExecStart=/home/user/sctplab server -addr 0.0.0.0:9899
-Restart=always
-RestartSec=2
-
-[Install]
-WantedBy=multi-user.target
-```
+Cross-compile locally; the server needs no Go:
 
 ```bash
-systemctl enable --now sctplab
-journalctl -u sctplab -f   # association logs
+GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o bin/linux/sctplab ./cmd/sctplab
+GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o bin/linux/quicbench ./cmd/quicbench
+sha256sum bin/linux/*                      # verify again on the server after upload
+ssh user@vps 'mkdir -p /opt/sctp-udp-lab/{logs,run,results} && cd /opt/sctp-udp-lab && ufw status numbered > ufw_before.txt'
+scp bin/linux/sctplab bin/linux/quicbench user@vps:/opt/sctp-udp-lab/
 ```
 
-## 2. Path baselines
+## 2. Ports
+
+| Port | Service | Purpose |
+|---|---|---|
+| UDP 9899 | `sctplab server` | SCTP over UDP, stock config |
+| UDP 9890 | `sctplab server -rto-min 200 -min-cwnd 65536` | tuned SCTP (floor + RTO) |
+| UDP 9891 / 9892 | fork binary, `SCTP_PACING=1` | pacing experiments (optional) |
+| UDP 9798 | `quicbench server` | QUIC baseline |
+| UDP 9797 | `sctplab bench-udp -role server` | raw-UDP capacity probes |
+| TCP 9796 | `sctplab bench-tcp -role server` | kernel-TCP baseline |
+
+All must be free before use (`ss -un` / `ss -ln`); open each with
+`ufw allow <port>/<proto> comment 'sctp-udp-lab'`.
+
+## 3. Start (one PID file each, low priority)
 
 ```bash
-# on the VPS
-apt install -y iperf3
-iperf3 -s                       # TCP+UDP baseline
-
-# on the client (Windows): iperf3 via scoop/choco
-iperf3 -c <vps> -t 15                    # TCP down
-iperf3 -c <vps> -t 15 -R                 # TCP up
-iperf3 -c <vps> -t 15 -u -b 200M         # UDP down
-iperf3 -c <vps> -t 15 -u -b 200M -R      # UDP up
+cd /opt/sctp-udp-lab
+start() { local name=$1; shift; nohup nice -n 19 "$@" > "logs/$name.log" 2>&1 & echo $! > "run/$name.pid"; }
+start sctplab   ./sctplab server -addr 0.0.0.0:9899 -rwnd 4194304
+start quicbench ./quicbench server -addr 0.0.0.0:9798
+start bench-udp ./sctplab bench-udp -role server -addr 0.0.0.0:9797
+start bench-tcp ./sctplab bench-tcp -role server -addr 0.0.0.0:9796
+sleep 1.5; ss -tulnp | grep -E ':(9899|9798|9797|9796)\b'   # must show only lab PIDs
 ```
 
-Or with the built-in baselines (no iperf3 needed on the client):
+## 4. Client matrix (Windows)
 
 ```bash
-./bin/sctplab bench-tcp -role client -server <vps>:9796 -dir down -duration 15s -out results/vps.jsonl
-./bin/sctplab bench-udp -role client -server <vps>:9797 -dir down -duration 15s -rate 20000 -out results/vps.jsonl
-./bin/quicbench client -server <vps>:9798 -mode throughput -duration 15s -out results/vps.jsonl
+VPS=<host> bash scripts/run_vps.sh basics clean loss nat
 ```
 
-## 3. WAN SCTP scenarios
+## 5. Cleanup (verified)
 
 ```bash
-./bin/sctplab client -server <vps>:9899 -mode connect -out results/vps.jsonl
-./bin/sctplab client -server <vps>:9899 -mode throughput -dir down -msgsize 16384 -duration 20s -out results/vps.jsonl -label wan
-./bin/sctplab client -server <vps>:9899 -mode throughput -dir up   -msgsize 16384 -duration 20s -out results/vps.jsonl -label wan
-./bin/sctplab client -server <vps>:9899 -mode latency -rate 50 -duration 20s -out results/vps.jsonl -label wan
-./bin/sctplab client -server <vps>:9899 -mode throughput-ping -msgsize 16384 -duration 20s -out results/vps.jsonl -label wan
-./bin/sctplab client -server <vps>:9899 -mode soak -rate 2 -keepalive 10s -duration 600s -out results/vps.jsonl -label wan-10min
+cd /opt/sctp-udp-lab
+for f in run/*.pid; do pid=$(cat "$f"); comm=$(ps -o comm= -p "$pid");
+  case "$comm" in sctplab|quicbench|sctplab-fork) kill "$pid";; *) echo "SKIP $f ($comm)";; esac; done
+for p in 9899/udp 9890/udp 9891/udp 9892/udp 9798/udp 9797/udp 9796/tcp; do ufw --force delete allow "$p"; done
+diff <(sed -E 's/^\[ *[0-9]+\] //; s/  */ /g' ufw_before.txt | sort) <(ufw status numbered | sed -E 's/^\[ *[0-9]+\] //; s/  */ /g' | sort)
 ```
 
-## 4. Controlled loss on the WAN path (root required)
+The run on 2026-12-19 ended with: 7 lab processes stopped by verified PID,
+all lab ports closed, **ufw ruleset identical to the pre-test snapshot**,
+production services active with unchanged PIDs, load 0.00, lab directory
+removed.
 
-netem on the server's egress toward the client (server → client):
+## Kernel SCTP (not tested)
 
-```bash
-# 5% loss toward the client
-tc qdisc add dev eth0 root netem loss 5% delay 40ms
-
-# remove
-tc qdisc del dev eth0 root
-```
-
-Alternative without root: run link-emu on the VPS side (adds a hop):
-
-```bash
-./sctplab link-emu -listen 0.0.0.0:9898 -target 127.0.0.1:9899 -loss 0.05
-# the client connects to <vps>:9898
-```
-
-## 5. Report
-
-```bash
-./bin/sctplab report -in results/vps.jsonl -out results/RESULTS_VPS.md
-```
-
-## 6. Success criteria (for the integration decision)
-
-- Association establishes from behind NAT on the first try; keepalive shorter
-  than the NAT timeout holds the association indefinitely.
-- Throughput on a clean WAN path: at least ~60-70% of raw UDP on the same path
-  (SCTP framing + userspace stack overhead).
-- Under 1-5% loss: connection stays up, goodput degrades more gracefully than
-  the transport being backed up; zero lost bytes (SCTP reliability).
-- Reconnect after a break: automatic, under 5 seconds.
+The VPS kernel ships SCTP as a module (`CONFIG_IP_SCTP=m`, `sctp.ko`), not
+loaded; no userspace SCTP tools installed. Testing kernel SCTP with RFC 6951
+UDP encapsulation would need `modprobe sctp` plus lksctp-tools — a separate,
+explicitly approved change, not part of this stage.

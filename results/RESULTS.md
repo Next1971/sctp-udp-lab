@@ -1,3 +1,8 @@
+> **Note (2026-12-19):** the QUIC rows labelled `loss0.01`, `loss0.05`,
+> `loss0.10` in this report are invalid — the QUIC client bypassed the loss
+> emulator (see erratum 2 in `experiments/README.md`). All other rows are
+> unaffected. Valid QUIC-under-loss data: `docs/wan-results.md`.
+
 # SCTP over UDP test results
 
 Source: `results/local.jsonl`

@@ -2,10 +2,20 @@
 
 Analysis of the loopback finding: SCTP over UDP (pion/sctp v1.12.3) drops from
 ~300 Mbps on a clean link to 5.1 / 1.7 / 0.8 Mbps at 1% / 5% / 10% packet
-loss, while QUIC (quic-go, Cubic) keeps 357 / 359 / 363 Mbps on the same
-emulated path. All numbers below are from `scripts/run_tuning.sh`
+loss. (The original comparison row — "QUIC keeps 357–363 Mbps on the same
+emulated path" — was an emulator bypass; see the banner above.) All numbers below are from `scripts/run_tuning.sh`
 (10 s downloads, 16 KB messages, link-emu +10 ms ±2 ms jitter, 4 MB rwnd);
 raw data in `results/loss-tuning.jsonl`, tables in `results/RESULTS_TUNING.md`.
+
+> **Corrections (2026-12-19, WAN stage) — read first.** (1) Every QUIC
+> number in this document is **quic-go with NewReno (beta 0.7)**, not Cubic:
+> quic-go v0.48+ ships no Cubic and exposes no congestion-control hook.
+> (2) The loopback "QUIC under loss" figures (357–363 Mbps) are invalid —
+> the QUIC client bypassed the loss emulator (script bug); the QUIC clean
+> loopback figures (≈ 374 Mbps) remain valid. Under real emulated loss on the
+> WAN path quic-go/NewReno collapses as well (4.4 Mbps @1 %, 1.4 Mbps @5 %,
+> RTT 55 ms) — see [wan-results.md](wan-results.md). Statements below that
+> frame QUIC as the loss-tolerant reference are superseded by the WAN data.
 
 ## TL;DR
 
@@ -40,7 +50,7 @@ Measured improvements without touching the library (all flags now in
 | MTU 4000, defaults | 15.1 Mbps | 2.9 Mbps |
 | MTU 4000 + full tuning | **89.7 Mbps** | **69.7 Mbps** |
 | MTU 8000 + full tuning | **146 Mbps** | **113 Mbps** |
-| QUIC on the same path | 357 Mbps | 359 Mbps |
+| QUIC (quic-go NewReno, clean loopback; loss rows invalid — banner) | 374 Mbps | 374 Mbps |
 | Tuned SCTP, clean link (sanity) | 771 Mbps, no regression | — |
 
 ## Mechanism, with code references
@@ -96,14 +106,18 @@ numbers. So we forked pion locally and lifted the budget 64x
 at 4380, the TLR budget (4800 B) rarely binds; the window itself is the
 constraint. TLR is protective for WebRTC media bursts, not the killer here.
 
-### 6. Why QUIC doesn't collapse
+### 6. Why QUIC (quic-go/NewReno) does better on a clean link — and why it collapses under loss too
 
-quic-go runs Cubic with pacing: multiplicative decrease once per recovery
-(not per loss), cubic regrowth function, and loss recovery that keeps the pipe
-full via SACK + PTO. Under 10% loss it sustains ~360 Mbps where pion's
-Reno-flavored CC sustains ~20 Mbps tuned / 0.8 Mbps default. This is a
-congestion-control sophistication gap, not a "SCTP vs QUIC protocol" gap —
-kernel SCTP with CUBIC would behave much closer to QUIC.
+On a clean loopback link quic-go reaches ≈ 374 Mbps vs pion's ≈ 316–371 Mbps:
+per-ack window accounting, pacing, and loss recovery without the 1 s RTO
+floor and the fast-recovery entry cost. Under random loss, however,
+quic-go's stock NewReno (beta 0.7, one cut per window, +1 MSS per RTT
+regrowth) follows the same Reno dynamics as pion's stock controller and
+lands on the same Mathis bound within a factor of ~2 (WAN, RTT 55 ms:
+4.4 Mbps @1 % and 1.4 Mbps @5 % vs pion's 2.1 and 0.9). A loss-tolerant
+controller such as BBR — not available in stock quic-go — would be the
+apples-to-apples "modern CC" reference; it was not measured (see the
+correction banner).
 
 ## Practical guidance
 
@@ -160,7 +174,7 @@ sentinel), the corrected picture is:
 | pacing on stock CC       | — | 0.5-1.6 ¹ | 313 Mbps |
 | stock + floor64K + rto200 | — | 20.6 | — |
 | CUBIC + floor64K + rto200 | — | 20.7 | — |
-| QUIC (same emu path)     | 357 | 359 | 374 Mbps |
+| QUIC (quic-go NewReno)   | — † | — † | 374 Mbps |
 
 ¹ heavy-tailed RTO lottery at the 1 s floor; single 10 s runs spread ~6x.
 
@@ -180,10 +194,16 @@ Conclusions that survive the correction:
 
 ## Bottom line for the masque-vpn backup-transport decision
 
-- **Degraded-path backup**: QUIC wins decisively. Even fully-tuned SCTP
-  (floor + rto200) reaches ~20 Mbps at 5% loss on a path where QUIC does
-  359 — and a heavy loss regime is precisely when a backup engages. Stock
-  SCTP (~1 Mbps) is unusable there.
+† Loopback QUIC-under-loss was never measured (emulator bypass). On the
+  WAN path (RTT 55 ms) quic-go/NewReno gives 4.4 Mbps @1 % and 1.4 Mbps
+  @5 % — [wan-results.md](wan-results.md).
+
+- **Degraded-path backup**: neither stock transport is usable — on the WAN
+  path stock SCTP gives 0.9–2.1 Mbps and quic-go/NewReno 1.4–4.4 Mbps under
+  1–5 % loss. The tuned SCTP floor holds ~8 Mbps there by ignoring
+  congestion below 64 KB (effective, not congestion-friendly). The real
+  lever for a degraded-path backup is a loss-tolerant congestion
+  controller; adding SCTP does not provide one.
 - **Clean-but-filtered path**: SCTP-over-UDP remains viable — genuine clean
   numbers are 371-422 Mbps vs quic-go's 374 on loopback (comparable; the
   earlier "3x faster" claims were contamination), with reliability and
