@@ -33,9 +33,9 @@ RTT-under-load / loss (1%, 5%, 10%) / NAT scenarios. Full data:
 
 | Loss | SCTP over UDP | SCTP tuned | CUBIC fork (MTU 1200) | QUIC (quic-go) |
 |---|---|---|---|---|
-| 1% | 5.1 Mbps | 23 Mbps | **72.4 Mbps** | 357 Mbps |
-| 5% | 1.7 Mbps | 20 Mbps | **68.6 Mbps** | 359 Mbps |
-| 10% | 0.8 Mbps | 16 Mbps | **69.3 Mbps** | 363 Mbps |
+| 1% | 5.1 Mbps | 23 Mbps | **71.7 Mbps** | 357 Mbps |
+| 5% | 1.7 Mbps | 20 Mbps | **68.5 Mbps** | 359 Mbps |
+| 10% | 0.8 Mbps | 16 Mbps | **73.5 Mbps** | 363 Mbps |
 
 Root cause and the tuning recipe are analyzed in depth in
 [docs/loss-analysis.md](docs/loss-analysis.md): the collapse comes from
@@ -47,14 +47,17 @@ knobs (`-rto-min -ca-step -min-cwnd -fast-rtx-wnd -mtu`) are wired into both
 binaries; the tuning matrix is reproducible via `scripts/run_tuning.sh`
 (results in `results/RESULTS_TUNING.md`).
 
-Beyond tuning, a local pion/sctp fork implements two structural fixes
+Beyond tuning, a local pion/sctp fork implements three structural fixes
 (`experiments/cc-fork.patch`, env-gated): an adaptive CA step
-(`SCTP_ADAPTIVE_STEP=1`) and an RFC 9438 CUBIC port (`SCTP_CUBIC=1`) —
-the CUBIC port lifts WAN-realistic MTU-1200 throughput under 1-10% loss to
-~70 Mbps (loss-rate-insensitive), ×14-87 over stock, and raises
-clean-channel throughput ~40% too, with byte-perfect delivery intact.
-Remaining ~5x gap to QUIC is attributed to pacing + per-ack CC smoothing.
-Measured data: [results/RESULTS_FORK.md](results/RESULTS_FORK.md).
+(`SCTP_ADAPTIVE_STEP=1`), an RFC 9438 CUBIC port (`SCTP_CUBIC=1`), and
+token-bucket pacing (`SCTP_PACING=1`). CUBIC lifts WAN-realistic MTU-1200
+throughput under 1-10% loss to ~70 Mbps (loss-rate-insensitive), ×14-87 over
+stock; pacing alone lifts stock CC 44x at 5% loss (1.6 → 70.6 Mbps) —
+apparently by unlocking pion's pendingQueue-gated window growth (hypothesis,
+see loss-analysis.md); the fixed CUBIC fork also reaches 1191 Mbps on a
+clean loopback (vs ~316 stock, 374 quic-go). Remaining ~5x gap to QUIC under
+loss is per-ack recovery/CC granularity. Measured data:
+[results/RESULTS_FORK.md](results/RESULTS_FORK.md).
 
 **Implication for the main project:** a backup transport is typically switched
 to *because* the primary path has degraded. On degraded links pion/sctp is

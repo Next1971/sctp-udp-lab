@@ -8,7 +8,7 @@
  	"strings"
  	"sync"
  	"sync/atomic"
-@@ -210,6 +211,14 @@
+@@ -210,6 +211,15 @@
  	tlrGoodOpsResetThreshold = 16
  )
  
@@ -18,12 +18,13 @@
 +var (
 +	envAdaptiveStep = os.Getenv("SCTP_ADAPTIVE_STEP") == "1"
 +	envCubic        = os.Getenv("SCTP_CUBIC") == "1"
++	envPacing       = os.Getenv("SCTP_PACING") == "1"
 +)
 +
  func getAssociationStateString(assoc uint32) string {
  	switch assoc {
  	case closed:
-@@ -324,6 +333,13 @@
+@@ -324,6 +334,20 @@
  	fastRtxWnd                uint32 // Send window for fast retransmit
  	cwndCAStep                uint32 // Step of congestion window increase at Congestion Avoidance
  
@@ -34,27 +35,50 @@
 +	cubicWMax     uint32    // CUBIC W_max, bytes
 +	cubicWLastMax uint32    // CUBIC W_last_max, bytes (fast convergence)
 +
++	// Fork: token-bucket pacing state (env-gated).
++	paceEnabled   bool
++	paceTokens    float64   // bytes currently available to burst
++	paceLast      time.Time // last token refill
++	paceTimer     *time.Timer
++	paceThrottled bool // last gather pass stopped early due to tokens
++
  	// RTX & Ack timer
  	rtoMgr     *rtoManager
  	t1Init     *rtxTimer
-@@ -847,6 +863,8 @@
+@@ -847,6 +871,10 @@
  		minCwnd:                   cfg.MinCwnd,
  		fastRtxWnd:                cfg.FastRtxWnd,
  		cwndCAStep:                cfg.CwndCAStep,
 +		adaptiveStep:              envAdaptiveStep,
 +		cubicEnabled:              envCubic,
++		paceEnabled:               envPacing,
++		paceLast:                  time.Now(),
  
  		myMaxNumOutboundStreams: math.MaxUint16,
  		myMaxNumInboundStreams:  math.MaxUint16,
-@@ -2356,6 +2374,7 @@
+@@ -1196,6 +1224,9 @@
+ 	a.ackTimer.close()
+ 	a.stopRackTimer()
+ 	a.stopPTOTimer()
++	if a.paceTimer != nil {
++		a.paceTimer.Stop()
++	}
+ }
+ 
+ func (a *Association) readLoop() {
+@@ -2356,6 +2387,11 @@
  	a.setCWND(min32(4*a.MTU(), max32(2*a.MTU(), 4380)))
  	a.ssthresh = a.RWND()
  	a.partialBytesAcked, a.fastRecoverExitPoint, a.inFastRecovery = 0, 0, false
 +	a.cubicEpoch, a.cubicWMax, a.cubicWLastMax = time.Time{}, 0, 0
++	if a.paceTimer != nil {
++		a.paceTimer.Stop()
++	}
++	a.paceTokens, a.paceThrottled = 0, false
  
  	a.rackHead, a.rackTail = nil, nil
  	a.rackReoWnd, a.rackMinRTT, a.rackKeepInflatedRecoveries = 0, 0, 0
-@@ -3171,8 +3190,18 @@
+@@ -3171,8 +3207,18 @@
  		//      reset partial_bytes_acked to (partial_bytes_acked - cwnd).
  		if a.partialBytesAcked >= a.CWND() && a.pendingQueue.size() > 0 {
  			a.partialBytesAcked -= a.CWND()
@@ -75,7 +99,7 @@
  			a.log.Tracef("[%s] updated cwnd=%d ssthresh=%d acked=%d (CA)",
  				a.name, a.CWND(), a.ssthresh, totalBytesAcked)
  		}
-@@ -3230,7 +3259,13 @@
+@@ -3230,7 +3276,13 @@
  						//     last sent, according to the formula described in Section 7.2.3.
  						a.inFastRecovery = true
  						a.fastRecoverExitPoint = htna
@@ -90,7 +114,35 @@
  						a.setCWND(a.ssthresh)
  						a.partialBytesAcked = 0
  						a.willRetransmitFast = true
-@@ -4660,6 +4695,10 @@
+@@ -4138,6 +4190,15 @@
+ 
+ 			chunkBytes := chunkPayload.chunkSizeInPacket()
+ 
++			// Fork: pacing gate for new data (retransmissions bypass pacing).
++			paceCost := chunkBytes
++			if bytesInPacket == 0 {
++				paceCost += int(commonHeaderSize)
++			}
++			if !a.paceTakeLocked(paceCost) {
++				break
++			}
++
+ 			// ensure MTU bundling matches bundleDataChunksIntoPackets().
+ 			addBytes := chunkBytes
+ 			if bytesInPacket == 0 {
+@@ -4195,6 +4256,11 @@
+ 		a.notifyBlockWritable()
+ 	}
+ 
++	if a.paceThrottled {
++		a.paceScheduleWakeLocked()
++		a.paceThrottled = false
++	}
++
+ 	return chunks, sisToReset
+ }
+ 
+@@ -4660,6 +4726,10 @@
  		//      ssthresh = max(cwnd/2, 4*MTU)
  		//      cwnd = 1*MTU
  
@@ -101,18 +153,23 @@
  		a.ssthresh = max32(a.CWND()/2, 4*a.MTU())
  		a.setCWND(a.MTU())
  		a.log.Tracef("[%s] updated cwnd=%d ssthresh=%d inflight=%d (RTO)",
-@@ -5529,3 +5568,57 @@
+@@ -5529,3 +5599,143 @@
  
  	return init.marshal()
  }
 +
 +// cubicOnLoss updates CUBIC state at a loss event (fast-recovery entry or
-+// RTO expiry): W_max / W_last_max with fast convergence (RFC 9438 sec 4.6)
-+// and a fresh epoch. The caller holds the lock.
++// RTO expiry), before the window reduction. Fast convergence per RFC 9438
++// sec 4.7 and Linux tcp_cubic cubictcp_recalc_ssthresh: if the loss
++// happened before re-reaching the previous plateau (cwnd < W_last_max),
++// the saturation point is shrinking, so aim lower —
++// W_last_max = cwnd * (1 + beta) / 2 (beta = 717/1024 -> ~0.85 * cwnd).
++// The new epoch's origin W_max is then W_last_max (bictcp_update:
++// bic_origin_point = last_max_cwnd). The caller holds the lock.
 +func (a *Association) cubicOnLoss() {
 +	if a.cubicWLastMax > 0 && a.CWND() < a.cubicWLastMax {
-+		// Fast convergence: pull W_last_max further down.
-+		a.cubicWLastMax = a.CWND() * (2*1024 - 717) / (2 * 1024)
++		// Fast convergence: saturation point shrinking.
++		a.cubicWLastMax = a.CWND() * (1024 + 717) / (2 * 1024)
 +	} else {
 +		a.cubicWLastMax = a.CWND()
 +	}
@@ -158,4 +215,85 @@
 +		target = maxJump
 +	}
 +	return target
++}
++
++// paceRateLocked returns the pacing rate in bytes/sec: cwnd / SRTT, i.e.
++// the maximum rate congestion control allows anyway. Zero means "no RTT
++// sample yet" and disables pacing for that pass. The caller holds the lock.
++func (a *Association) paceRateLocked() float64 {
++	srttMs := a.SRTT()
++	if srttMs <= 0 {
++		return 0
++	}
++	return float64(a.CWND()) / (srttMs / 1000)
++}
++
++// paceBurstLocked is the token bucket capacity: at least 16 packets, or
++// 4 ms of rate, whichever is larger. The 4 ms share keeps the refill
++// interval above userspace timer granularity (~1-2 ms on Windows), so
++// pacing smooths bursts without throttling below the CC rate.
++// The caller holds the lock.
++func (a *Association) paceBurstLocked(rate float64) float64 {
++	burst := math.Max(float64(16*a.MTU()), rate*0.004)
++	return burst
++}
++
++// paceRefillLocked advances the token bucket to now and returns the
++// available tokens (math.MaxFloat64 when pacing is inactive).
++// The caller holds the lock.
++func (a *Association) paceRefillLocked(now time.Time) float64 {
++	rate := a.paceRateLocked()
++	if rate <= 0 {
++		return math.MaxFloat64
++	}
++	elapsed := now.Sub(a.paceLast).Seconds()
++	if elapsed < 0 {
++		elapsed = 0
++	}
++	a.paceLast = now
++	burst := a.paceBurstLocked(rate)
++	a.paceTokens = math.Min(burst, a.paceTokens+rate*elapsed)
++	return a.paceTokens
++}
++
++// paceTakeLocked charges cost bytes against the pacing bucket. It reports
++// whether the send may proceed now; otherwise it marks the association
++// throttled so the caller schedules a wake-up. The caller holds the lock.
++func (a *Association) paceTakeLocked(cost int) bool {
++	if !a.paceEnabled {
++		return true
++	}
++	tokens := a.paceRefillLocked(time.Now())
++	if tokens >= float64(cost) {
++		a.paceTokens = tokens - float64(cost)
++		return true
++	}
++	a.paceThrottled = true
++	return false
++}
++
++// paceScheduleWakeLocked arms a one-shot timer that wakes the write loop
++// once enough tokens for one more packet have refilled. Extra wake-ups are
++// harmless (the gather path is idempotent). The caller holds the lock.
++func (a *Association) paceScheduleWakeLocked() {
++	rate := a.paceRateLocked()
++	if rate <= 0 {
++		return
++	}
++	deficit := float64(a.MTU()+uint32(commonHeaderSize)) - a.paceTokens
++	if deficit <= 0 {
++		a.awakeWriteLoop()
++		return
++	}
++	delay := time.Duration(deficit / rate * float64(time.Second))
++	if delay < 500*time.Microsecond {
++		delay = 500 * time.Microsecond
++	}
++	if delay > 100*time.Millisecond {
++		delay = 100 * time.Millisecond
++	}
++	if a.paceTimer != nil {
++		a.paceTimer.Stop()
++	}
++	a.paceTimer = time.AfterFunc(delay, a.awakeWriteLoop)
 +}
