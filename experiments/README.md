@@ -105,12 +105,17 @@ Mbps @5% loss). The TLR limiter gates sends only during tail-loss recovery
 episodes and does not bind when cwnd itself is pinned low. TLR was reverted
 to stock inside the cc-fork above (the experiments are independent of it).
 
-## upstream-cubic branch (PR candidate, 2026-12-19)
+## upstream-cubic branch (submitted upstream)
 
-`https://github.com/Next1971/sctp/tree/cubic-congestion-control` — the CUBIC
-experiment ported to upstream quality: `Config.EnableCubic` +
+Submitted as **pion/sctp PR [#545](https://github.com/pion/sctp/pull/545)**
+(branch: https://github.com/Next1971/sctp/tree/cubic-congestion-control) —
+the CUBIC experiment ported to upstream quality: `Config.EnableCubic` +
 `WithEnableCubic` option (pion API style, default off), helpers in a separate
 `cubic.go`, and a `cubic_test.go` unit suite. Full upstream test suite passes.
+
+The pacing observation went upstream as
+**issue [#546](https://github.com/pion/sctp/issues/546)** (pendingQueue
+growth-gate hypothesis, with the 44x pacing-on-stock-CC measurement).
 
 End-to-end benchmark of the actual PR branch (same conditions as above;
 `results/upstream-cubic.jsonl`):
