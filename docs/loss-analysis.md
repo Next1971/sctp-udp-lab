@@ -110,10 +110,11 @@ kernel SCTP with CUBIC would behave much closer to QUIC.
 ### For WAN-realistic MTU (~1200–1400)
 
 Path MTU limits SCTP-over-UDP packets to ~1200 B (larger packets would IP-
-fragment; fragment loss amplification makes that strictly worse). So on real
-WAN paths the honest ceiling of the tuning matrix is the ~20 Mbps row
-(1–10% loss, all knobs applied). That is a **10–18x gap to QUIC** under loss.
-Good enough for a control channel or keepalive lane; not for bulk backup.
+fragment; fragment loss amplification makes that strictly worse). Config
+tuning alone reaches ~16-23 Mbps under 1-10% loss (10-18x behind QUIC), but
+the CUBIC fork (see next section) reaches **~70 Mbps at the same MTU**,
+closing the gap to ~5x. Good enough for bulk backup in a pinch; the residual
+gap is pacing + per-ack smoothing.
 
 ### Where large MTU is legal (loopback, some LAN/overlay paths)
 
@@ -131,22 +132,87 @@ If the underlying path accepts large UDP datagrams without fragmentation
 -mtu 4000               # only where large datagrams are safe
 ```
 
-### Upstream opportunities (if we want SCTP under loss to be competitive)
+### Upstream opportunities (status after the fork experiments)
 
-1. Make `cwndCAStep`/`MinCwnd` defaults adaptive (e.g. step = cwnd/8, floor
-   = 16–64 KB) — the single biggest measured lever, config-level today.
-2. `defaultRTOMin: 1000 → 200`.
-3. Port a Cubic controller — the structural fix; big effort.
-4. Pacing — sends are bursty; on shaping paths bursts induce loss.
+1. Adaptive CA default (step = cwnd/8) — measured: 14-67x under loss; a
+   one-line default change upstream.
+2. CUBIC port — measured in our fork: 14-87x, loss-rate-insensitive
+   (~80 lines); the structural fix, viable as a config-gated upstream PR.
+3. Pacing — the remaining ~5x gap to QUIC; the next real work.
+4. `defaultRTOMin: 1000 → 200` — +33% alone, +4% on top of CUBIC; RFC
+   9260 conformists may resist (sec 14.5 specifies 1 s).
+
+## Fork experiments: what actually fixes it (measured)
+
+We implemented both upstream candidates as env-gated patches to a local fork
+(`experiments/cc-fork.patch`, ~161 lines of diff including both features):
+
+1. **Adaptive CA step** (`SCTP_ADAPTIVE_STEP=1`): the congestion-avoidance
+   growth step becomes `max(MTU, cwnd/8)` per RTT instead of one MTU —
+   ~10 lines.
+2. **RFC 9438 CUBIC** (`SCTP_CUBIC=1`): full state machine (W_max,
+   W_last_max, epoch, K = cbrt(W_max(1-beta)/C), beta = 717/1024, C = 0.4,
+   fast convergence), multiplicative decrease at fast-recovery entry (cwnd x0.7
+   instead of x0.5), epoch reset at RTO, `max(W_cubic(t), Reno estimate)`
+   with a per-RTT jump cap standing in for tcp_cubic's per-ack smoothing —
+   ~80 lines (state + 3 hooks + 2 helpers).
+
+Results (down, 16 KB messages, **WAN-realistic MTU 1200**, link-emu +10 ms
+±2 ms, 10 s runs; raw data `results/cc-fork.jsonl`):
+
+| Configuration      | 1% loss | 5% loss | 10% loss | clean (direct) |
+|---|---|---|---|---|
+| stock pion/sctp     | 5.1 Mbps | 1.6 Mbps | 0.8 Mbps | ~316 Mbps |
+| adaptive step       | 71.0 | 76.4 | 53.5 | 438 Mbps |
+| CUBIC               | **72.4** | **68.6** | **69.3** | **443 Mbps** |
+| CUBIC + rto-min 200 | — | 71.5 | 70.6 | — |
+| QUIC (same emu path)| 357 | 359 | 363 | ~374 Mbps |
+
+Findings:
+
+- **CUBIC works and behaves like CUBIC**: nearly loss-rate-insensitive
+  (69-72 Mbps at 1-10%), exactly the expected signature. The adaptive step
+  matches it at low loss but degrades at 10%.
+- vs stock at MTU 1200 this is a **14-87x** improvement; vs the manual
+  config-tuning ceiling (~20 Mbps) it is **~3.5x** better — the structural
+  fix outperforms all knobs combined.
+- Both fixes also lift clean-channel throughput ~40% (438/443 vs ~316 Mbps
+  at 16 KB messages) — window growth after rare loss/reorder events stops
+  being a bottleneck.
+- Byte-perfect delivery in every fork run: reliability is untouched.
+- The remaining **~5x gap to QUIC** is consistent across loss levels.
+  The most plausible residual factors: per-ack CC smoothing and pacing
+  (quic-go paces sends at ~cwnd/RTT rate; pion has no pacing at all and
+  sends in bursts), plus PTO-probe behavior. Pacing is the next lever if
+  SCTP parity with QUIC matters.
+- Effort estimate, now empirically validated: adaptive step = hours;
+  CUBIC port = one focused evening (~80 lines); pacing = the remaining
+  real work.
+
+### Upstream guidance for pion/sctp
+
+- The CUBIC port is upstream-viable as-is: localized changes (3 hook sites
+  + state), RFC-backed, gated behind a config option to preserve WebRTC
+  defaults. Our benchmark harness + JSONL data make a strong PR attachment.
+- The adaptive step is a one-line default change but changes behavior for
+  all users; CUBIC-behind-a-flag is the safer upstream story.
+- `RTO.Min` 1000 -> 200 would deviate from RFC 9260 sec 14.5 defaults
+  (which *specify* 1 s); Linux deviates for performance, but expect
+  pushback — keep it as an option.
 
 ## Bottom line for the masque-vpn backup-transport decision
 
 - **Degraded-path backup** (the usual reason to switch to a backup): QUIC —
-  already the main project's transport — wins by 1–2 orders of magnitude
-  under loss, even against fully-tuned pion/sctp. SCTP-over-UDP adds no
-  capability here.
+  already the main project's transport — still wins, but with the CUBIC fork
+  the picture changes materially: stock 5.1/1.6/0.8 Mbps becomes 72/69/69
+  Mbps at 1/5/10% loss (WAN MTU 1200). Stock SCTP adds no capability; a
+  CUBIC-patched SCTP is a plausible degraded-path fallback at ~5x below QUIC,
+  and a strong one if the upstream PR lands.
 - **Clean-but-filtered path** (DPI mangles/kills TCP or known VPN protocols,
   but the raw UDP path itself is clean): tuned SCTP-over-UDP is viable —
   reliable, byte-perfect, multistreaming, and on clean links actually faster
-  than quic-go in our loopback runs (771 vs 374 Mbps) thanks to simpler
-  framing. This is the remaining niche worth the WAN stage.
+  than quic-go in our loopback runs (443 fork / 771 tuned-MTU4000 vs 374 Mbps)
+  thanks to simpler framing. This is the remaining niche worth the WAN stage.
+- The CUBIC patch (~80 lines, `experiments/cc-fork.patch`) is small enough
+  to carry in a fork, and strong enough (with our benchmark data) for an
+  upstream PR to pion/sctp.
