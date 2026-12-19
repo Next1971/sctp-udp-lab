@@ -76,6 +76,12 @@ type Control struct {
 	Bytes uint64 `json:"bytes,omitempty"`
 	Err   string `json:"err,omitempty"`
 
+	// Sender congestion-window telemetry, sampled during down runs
+	// (TypeDone). Zero when the sender did not sample.
+	CwndMin uint32 `json:"cwnd_min,omitempty"`
+	CwndAvg uint32 `json:"cwnd_avg,omitempty"`
+	CwndMax uint32 `json:"cwnd_max,omitempty"`
+
 	// Latency probes (TypePing / TypePong)
 	Seq int64 `json:"seq,omitempty"`
 	T   int64 `json:"t,omitempty"` // unix nanoseconds at ping send

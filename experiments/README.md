@@ -1,131 +1,105 @@
 # Experiments
 
 Local pion/sctp forks used to test congestion-control hypotheses. The full
-fork copies are not committed (see .gitignore); only the patches are, so
-anyone can reproduce from the stock module.
+fork copies are not committed (see .gitignore); only the patches are.
 
-## cc-fork.patch — adaptive CA step, RFC 9438 CUBIC, token-bucket pacing
+## ⚠️ MEASUREMENT INVALIDATION (2026-12-19, erratum)
 
-Three independent experiments, each gated by an env var so one binary serves
-all A/B configurations (299-line diff against pion/sctp v1.12.3):
+**All fork-era benchmark numbers published earlier from this repo are
+invalid.** `results/cc-fork.jsonl`, `results/cc-fork2.jsonl`,
+`results/upstream-cubic.jsonl`, and every table citing them (including the
+numbers in the upstream PR #545 description and issue #546) were produced by
+runs that connected to a **stale background server** holding port 9899 — a
+leftover from the TLR batch (`sctplab-tlr.exe`, MTU 4000 + full tuning
+config) that survived process cleanup because our kill-by-image list missed
+that binary name. Its throughput (~70 Mbps @5% loss) was misattributed to
+CUBIC / adaptive-step / pacing. The "five CC variants converge to one band"
+observation that prompted this investigation was, in fact, one server.
 
-- `SCTP_ADAPTIVE_STEP=1` — congestion-avoidance growth step becomes
-  `max(MTU, cwnd/8)` per RTT instead of stock's `max(MTU, cwndCAStep)`.
-- `SCTP_CUBIC=1` — RFC 9438 CUBIC, per-RTT (delay-time) approximation:
-  `W_cubic(t) = C(t-K)^3 + W_max`, beta = 717/1024, C = 0.4, fast
-  convergence; multiplicative decrease at fast-recovery entry, epoch reset
-  at RTO, `max(W_cubic(t), Reno estimate)` with a per-RTT jump cap standing
-  in for tcp_cubic's per-ack smoothing.
-- `SCTP_PACING=1` — token-bucket pacing for new data in
-  `popPendingDataChunksToSend` (retransmissions bypass): rate = cwnd/SRTT,
-  burst = max(16xMTU, 4ms of rate), one-shot wake-up timer for the next
-  packet's worth of tokens.
+How it was caught (now the standing protocol for every run):
 
-### Fast-convergence erratum (2026-12-19, caught in review)
+1. **Unique server port per run** — a stale process cannot poison a run.
+2. **Bind check** — wait for the server's own `listening` log line before
+   starting the client; abort otherwise.
+3. **Telemetry sentinel** — the server samples sender cwnd
+   (min/avg/max) into the done message; a stale binary never sends it. Any
+   run without `cwnd_*` fields in the output is invalid by construction.
+4. Kill **all** lab images (`sctplab*.exe`, `quicbench.exe`) between batches.
 
-The first published CUBIC numbers (results/cc-fork.jsonl) were measured with
-a wrong fast-convergence multiplier: `(2-beta)/2 ~= 0.65` instead of the
-RFC 9438 sec 4.7 / Linux `cubictcp_recalc_ssthresh` value
-`(1+beta)/2 = (1024+717)/2048 ~= 0.85`:
+Validated results: `results/ceiling.jsonl` (knob sweeps) and
+`results/clean-rerun.jsonl` (CC re-measurement + PR-branch re-bench).
+Everything below cites only validated runs or the pre-fork matrices
+(original 27-run matrix, tuning matrix) which predate the contamination.
 
-```c
-if (tcp_snd_cwnd(tp) < ca->last_max_cwnd && fast_convergence)
-        ca->last_max_cwnd = (tcp_snd_cwnd(tp) * (BICTCP_BETA_SCALE + beta))
-                             / (2 * BICTCP_BETA_SCALE);
-else
-        ca->last_max_cwnd = tcp_snd_cwnd(tp);
-```
+## Corrected results (MTU 1200, 16 KB messages, link-emu +10 ms ±2 ms, 10 s)
 
-Note the Linux-faithful detail: the reduced value IS stored in W_last_max and
-the new epoch's origin W_max is that same value (`bictcp_update`:
-`bic_origin_point = last_max_cwnd`), so a compounding ratchet under sustained
-early losses is intended behavior — it is bounded and self-stabilizing once
-the window reaches the shrinking plateau. The fix changed only the
-multiplier (0.65 -> 0.85). RFC 9438 also notes fast convergence targets
-multi-flow environments (SHOULD be off for single flows); Linux keeps it on
-by default, and so does this fork.
+Down direction; Mbps. "floor" = `-min-cwnd 65536`, "rto200" = `-rto-min 200`.
 
-Effect of the fix: loss throughput unchanged within noise (~5%), clean
-channel 443 -> 1191 Mbps (+170%) — the 0.65 ratchet was crushing the
-plateau whenever the rare loopback loss event engaged fast convergence.
-Corrected numbers below; cc-fork.jsonl retains the bugged runs for the
-record.
-
-### Measured (down, 16 KB messages, MTU 1200, link-emu +10 ms ±2 ms, 10 s)
-
-| Configuration            | 1% loss | 5% loss | 10% loss | clean (direct) |
+| Configuration                  | 1% loss | 5% loss | 10% loss | clean (direct) |
 |---|---|---|---|---|
-| stock pion/sctp          | 5.1 Mbps | 1.6 Mbps | 0.8 Mbps | ~316 Mbps |
-| adaptive step            | 71.0 | 76.4 | 53.5 | 438 Mbps |
-| CUBIC (fixed 0.85)       | 71.7 | 68.5 | **73.5** | **1191 Mbps** |
-| pacing only (stock CC)   | — | **70.6** | — | — |
-| adaptive + pacing        | — | 74.9 | — | — |
-| CUBIC + pacing           | 70.8 | 72.7 | 64.8 | 984 Mbps |
-| QUIC (same emu path)     | 357 | 359 | 363 | ~374 Mbps |
+| stock pion/sctp (v1.12.3)       | 5.4 | 0.9 ¹ | 0.4 | 371 |
+| + rto200                        | 5.3 | 2.1 | — | — |
+| + floor (64 KB)                 | — | 15.6 | — | — |
+| + floor + rto200                | — | **20.6** | — | — |
+| adaptive step (env)             | 6.7 | 1.4 | 0.5 | 333 |
+| CUBIC (env, fork)               | 7.6 | 2.6 ¹ | 1.0 | 398 |
+| CUBIC (PR branch #545 binary)  | 5.8 | 0.4 ¹ | 0.8 | 422 |
+| CUBIC + floor + rto200          | — | **20.7** | — | — |
+| stock + floor + rto200          | — | **20.6** | — | — |
+| pacing (env, fork, stock CC)    | — | 0.5–1.6 ¹ | 0.75 | 313 |
+| QUIC (quic-go, same emu path)   | 357 | 359 | 363 | 374 |
 
-Observations:
+¹ 5-10% loss with the default 1 s RTO floor is a heavy-tailed lottery: one
+  RTO backoff sequence dominates a 10 s run. Same-config spread up to ~6x
+  (e.g. CUBIC @5%: 0.43-2.55 across validated runs). Treat single numbers at
+  5-10% loss as samples from a wide distribution, and 1%-loss/clean numbers
+  as the reliable comparisons.
 
-- **Pacing alone lifts stock CC 44x at 5% loss** (1.6 -> 70.6 Mbps) — the
-  biggest single lever found. Working hypothesis (circumstantial, see
-  loss-analysis.md): pion's SS/CA growth hooks are gated on
-  `pendingQueue.size() > 0` at SACK-arrival time, and the instant-drain write
-  path leaves the queue empty at those instants under lossy paths, freezing
-  cwnd at the FR floor; pacing keeps the queue non-empty and unlocks growth.
-- CUBIC is loss-rate-insensitive (68-74 Mbps at 1-10%) as expected; the
-  multiplier fix mainly restored clean-channel throughput.
-- All CC variants converge to ~70-75 Mbps at MTU 1200 under loss — still
-  ~5x below QUIC on the same path. The residual gap is per-ack loss
-  recovery/CC granularity (quic-go reacts and paces per ack; our hooks are
-  per-RTT and pion's fast-recovery entries keep halving the window).
-- Pacing costs ~17% on a clean loopback (1191 -> 984 Mbps): token-bucket
-  timer wakes vs 0.6 ms RTT.
-- Byte-perfect delivery (`delivered == sent`) in every fork run.
+### What the corrected data actually says
 
-### Reproduce
+- **The growth law is not the lever under heavy loss.** With the practical
+  knobs applied (window floor + sane RTO), stock and CUBIC are identical:
+  20.6 vs 20.7 Mbps @5%. CUBIC's real effect is faster regrowth between
+  cuts when the window is dynamic: +36-40% @1% loss (7.2-7.6 vs 5.3-5.4)
+  and +7-14% on a clean link (398-422 vs 371).
+- **Pacing (token-bucket, our fork) does not improve stock CC** under loss
+  (0.5-1.6 vs 0.9 Mbps @5% — no improvement, slight regression) and costs
+  ~15% clean. The earlier "44x" claim was the stale-server artifact.
+- **The genuine levers at 5% loss are the window floor and the RTO floor**:
+  0.9 → 15.6 (floor 64 KB) → 20.6 (+rto200) Mbps. This confirms the
+  original mechanism analysis (resets + 1 s RTO stalls dominate), with the
+  refinement that the *regrowth law* barely matters — holding the window
+  open does.
+- **A recovery-machinery ceiling sits at ~15-21 Mbps @5% loss** even with a
+  forced 64-256 KB window (floor 64K: 15.6, floor 256K: 15.2, +rto200:
+  20.6-20.7). QUIC sustains 359 Mbps on the same emulated path — a ~17x
+  machinery gap (per-ack loss recovery, no 1 s RTO floor, no miss-indicator
+  latency, no ordered-stream reassembly stalls) that no congestion
+  controller closes.
+- cwnd telemetry: with a floor, cwnd stays exactly at the floor during loss
+  runs (growth hooks fire rarely), and dynamic-window runs pin at 3-26 KB
+  average — the window is the binding constraint at 5-10% loss, and cuts +
+  stalls, not the growth curve, set it.
 
-```bash
-cp -r "$(go env GOMODCACHE)/github.com/pion/sctp@v1.12.3" experiments/pion-sctp-tlr
-chmod -R u+w experiments/pion-sctp-tlr
-cd experiments/pion-sctp-tlr && git init && git apply ../cc-fork.patch && cd ../..
-go mod edit -replace github.com/pion/sctp=./experiments/pion-sctp-tlr
-go build -o bin/sctplab-fork.exe ./cmd/sctplab
-# the server env vars control the sender for -dir down runs:
-SCTP_CUBIC=1 SCTP_PACING=1 ./bin/sctplab-fork.exe server -addr 127.0.0.1:9899 &
-./bin/sctplab-fork.exe link-emu -listen 127.0.0.1:9898 -target 127.0.0.1:9899 -loss 0.05 -delay 10ms -jitter 2ms &
-./bin/sctplab-fork.exe client -server 127.0.0.1:9898 -mode throughput -dir down -duration 10s
-go mod edit -dropreplace github.com/pion/sctp   # restore stock
-```
+## cc-fork.patch — env-gated experiments
+
+`SCTP_ADAPTIVE_STEP=1`, `SCTP_CUBIC=1`, `SCTP_PACING=1` gates over stock
+pion v1.12.3 (299-line diff). See the corrected table above for what each
+actually does. The fast-convergence multiplier fix ((1+beta)/2 per RFC 9438
+sec 4.7 / Linux tcp_cubic, was (2-beta)/2 — caught in review) is correct on
+RFC authority; the earlier claimed *measured* effect of that fix was an
+artifact and is retracted.
 
 ## tlr-burst.patch — TLR burst limiter (acquitted)
 
-Earlier hypothesis test: lifted the TLR (Tail Loss Recovery) burst budget
-64x (256/128 MTU vs stock 4/2 MTU). **Result: no change** — throughput at
-MTU 1200 and 4000 matched stock exactly (20.0 vs 19.6 and 69.7 vs 69.7
-Mbps @5% loss). The TLR limiter gates sends only during tail-loss recovery
-episodes and does not bind when cwnd itself is pinned low. TLR was reverted
-to stock inside the cc-fork above (the experiments are independent of it).
+Lifting the TLR burst budget 64x changed nothing (measured pre-contamination
+with verified stock-binary servers at MTU 1200 and 4000). The limiter gates
+only tail-loss-recovery bursts and does not bind.
 
-## upstream-cubic branch (submitted upstream)
+## upstream-cubic branch (PR #545)
 
-Submitted as **pion/sctp PR [#545](https://github.com/pion/sctp/pull/545)**
-(branch: https://github.com/Next1971/sctp/tree/cubic-congestion-control) —
-the CUBIC experiment ported to upstream quality: `Config.EnableCubic` +
-`WithEnableCubic` option (pion API style, default off), helpers in a separate
-`cubic.go`, and a `cubic_test.go` unit suite. Full upstream test suite passes.
-
-The pacing observation went upstream as
-**issue [#546](https://github.com/pion/sctp/issues/546)** (pendingQueue
-growth-gate hypothesis, with the 44x pacing-on-stock-CC measurement).
-
-End-to-end benchmark of the actual PR branch (same conditions as above;
-`results/upstream-cubic.jsonl`):
-
-| Config                     | 1% loss | 5% loss | 10% loss | clean (direct) |
-|---|---|---|---|---|
-| PR branch, EnableCubic=true | 65.3 | 75.6 | 72.6 Mbps | 896 Mbps |
-| stock v1.12.3 (reference)   | 5.1 | 1.6 | 0.8 Mbps | ~316 Mbps |
-
-(The "stock" control run of this batch was invalidated by a port-bind race
-with the previous run's server — the measured 69 Mbps was the leftover CUBIC
-server; the reference stock row is the v1.12.3 published matrix, whose CC
-code is line-identical to current main.)
+`https://github.com/Next1971/sctp/tree/cubic-congestion-control` — CUBIC as
+`Config.EnableCubic` + `WithEnableCubic`, `cubic.go` + `cubic_test.go`, full
+upstream suite passes. **The PR description's benchmark table cited the
+invalid runs; corrected PR-branch numbers are in the table above**
+(pr-cubic rows) and are being posted upstream as a correction.

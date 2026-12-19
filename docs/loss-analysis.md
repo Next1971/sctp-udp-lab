@@ -142,103 +142,53 @@ If the underlying path accepts large UDP datagrams without fragmentation
 4. `defaultRTOMin: 1000 → 200` — +33% alone, +4% on top of CUBIC; RFC
    9260 conformists may resist (sec 14.5 specifies 1 s).
 
-## Fork experiments: what actually fixes it (measured)
+## Fork experiments: corrected results (see experiments/README.md erratum)
 
-We implemented all three upstream candidates as env-gated patches to a local
-fork (`experiments/cc-fork.patch`, 299-line diff against v1.12.3):
+The first published fork numbers (CUBIC 68-73 Mbps under loss, "loss-rate
+insensitive", pacing 44x, clean-channel 443-1191 Mbps) were measurement
+artifacts: every post-TLR-batch run had been served by a stale background
+server (details and the new measurement-hygiene protocol in
+[experiments/README.md](../experiments/README.md)). Re-measured with
+verified isolation (unique per-run ports, bind checks, cwnd-telemetry
+sentinel), the corrected picture is:
 
-1. **Adaptive CA step** (`SCTP_ADAPTIVE_STEP=1`): the congestion-avoidance
-   growth step becomes `max(MTU, cwnd/8)` per RTT instead of one MTU —
-   ~10 lines.
-2. **RFC 9438 CUBIC** (`SCTP_CUBIC=1`): full state machine (W_max,
-   W_last_max, epoch, K = cbrt(W_max(1-beta)/C), beta = 717/1024, C = 0.4,
-   fast convergence), multiplicative decrease at fast-recovery entry (cwnd x0.7
-   instead of x0.5), epoch reset at RTO, `max(W_cubic(t), Reno estimate)`
-   with a per-RTT jump cap standing in for tcp_cubic's per-ack smoothing.
-3. **Token-bucket pacing** (`SCTP_PACING=1`): new-data sends in
-   `popPendingDataChunksToSend` are gated by a bucket at rate cwnd/SRTT,
-   burst = max(16xMTU, 4 ms of rate); retransmissions bypass pacing.
+| Configuration (MTU 1200) | 1% loss | 5% loss | clean |
+|---|---|---|---|
+| stock                    | 5.4 Mbps | 0.9 Mbps ¹ | 371 Mbps |
+| CUBIC (fork / PR #545)   | 5.8-7.6 | 0.4-2.6 ¹ | 398-422 Mbps |
+| adaptive step            | 6.7 | 1.4 | 333 Mbps |
+| pacing on stock CC       | — | 0.5-1.6 ¹ | 313 Mbps |
+| stock + floor64K + rto200 | — | 20.6 | — |
+| CUBIC + floor64K + rto200 | — | 20.7 | — |
+| QUIC (same emu path)     | 357 | 359 | 374 Mbps |
 
-### Fast-convergence erratum
+¹ heavy-tailed RTO lottery at the 1 s floor; single 10 s runs spread ~6x.
 
-The first published CUBIC numbers (`results/cc-fork.jsonl`) were measured
-with a wrong fast-convergence multiplier — `(2-beta)/2 ~= 0.65` instead of
-the RFC 9438 sec 4.7 / Linux `cubictcp_recalc_ssthresh` value
-`(1+beta)/2 ~= 0.85` of cwnd (caught in review). The Linux-faithful
-structure — reduced value stored in W_last_max and the new epoch origin
-W_max equal to it — was kept; only the multiplier was fixed. Effect:
-loss-level numbers unchanged within ~5% noise; clean channel
-443 -> **1191 Mbps** (+170%), because the 0.65 ratchet had been crushing
-the plateau whenever the rare loopback loss event engaged fast convergence.
+Conclusions that survive the correction:
 
-### Results (down, 16 KB messages, WAN-realistic MTU 1200, link-emu +10 ms ±2 ms, 10 s)
-
-| Configuration            | 1% loss | 5% loss | 10% loss | clean (direct) |
-|---|---|---|---|---|
-| stock pion/sctp          | 5.1 Mbps | 1.6 Mbps | 0.8 Mbps | ~316 Mbps |
-| adaptive step            | 71.0 | 76.4 | 53.5 | 438 Mbps |
-| CUBIC (fixed 0.85)       | 71.7 | 68.5 | **73.5** | **1191 Mbps** |
-| pacing only (stock CC)   | — | **70.6** | — | — |
-| adaptive + pacing        | — | 74.9 | — | — |
-| CUBIC + pacing           | 70.8 | 72.7 | 64.8 | 984 Mbps |
-| QUIC (same emu path)     | 357 | 359 | 363 | ~374 Mbps |
-
-Findings:
-
-- **Pacing alone lifts stock CC 44x at 5% loss** (1.6 -> 70.6 Mbps) — the
-  biggest single lever found, and it needs no CC changes at all. Working
-  hypothesis (circumstantial, worth a targeted confirmation before filing
-  upstream): pion's SS/CA growth hooks are gated on
-  `pendingQueue.size() > 0` at SACK-arrival time; the instant-drain write
-  path leaves the queue empty at those instants under lossy paths, so cwnd
-  never regrows beyond the FR floor; pacing keeps the queue non-empty and
-  unlocks the growth hooks. This would also explain why CUBIC/adaptive
-  worked without pacing: they amplify the few firings (x1.5 / cwnd/8 per
-  firing) while stock CA gains only one MTU per firing.
-- **CUBIC behaves like CUBIC**: loss-rate-insensitive (68-74 Mbps at 1-10%).
-  The multiplier fix mainly restored clean-channel throughput.
-- All CC variants converge to ~70-75 Mbps at MTU 1200 under loss — still
-  ~5x below QUIC on the same emu path. The residual gap is per-ack loss
-  recovery and per-ack CC/pacing granularity: quic-go reacts to every ack
-  and paces every packet; pion's hooks fire per RTT at best, and its
-  miss-indicator fast recovery keeps halving the window under sustained
-  loss. Closing it would require per-ack CC + pacing, i.e. a much deeper
-  sender rework.
-- Pacing costs ~17% on a clean loopback (1191 -> 984 Mbps) — token-bucket
-  timer wakes vs 0.6 ms RTT; acceptable, and irrelevant on real WAN RTTs.
-- Byte-perfect delivery in every fork run: reliability is untouched.
-- Effort, empirically validated: adaptive step = hours; CUBIC port = ~80
-  lines, one focused evening; pacing = ~100 lines, another evening.
-
-### Upstream guidance for pion/sctp
-
-- The CUBIC port is upstream-viable: localized changes (3 hook sites +
-  state), RFC-backed, gated behind a config option to preserve WebRTC
-  defaults. Our benchmark harness + JSONL data make a strong PR attachment.
-- The growth-hook gating (`pendingQueue.size() > 0` as a growth condition)
-  deserves investigation upstream regardless of CC choice — if the
-  hypothesis holds, it is a stock performance bug affecting every bulk
-  sender on lossy paths.
-- The adaptive step is a one-line default change but changes behavior for
-  all users; CUBIC-behind-a-flag is the safer upstream story.
-- `RTO.Min` 1000 -> 200 would deviate from RFC 9260 sec 14.5 defaults
-  (which *specify* 1 s); Linux deviates for performance, but expect
-  pushback — keep it as an option.
+- **The mechanism analysis above stands**: cuts + 1 s RTO stalls pin the
+  window (cwnd telemetry: 3-26 KB average at 5-10% loss).
+- **The growth law is not the lever under heavy loss.** On top of the
+  window floor + sane RTO, CUBIC and stock are identical (20.7 vs 20.6).
+  CUBIC's genuine value is faster regrowth between cuts at low loss
+  (+36-40% at 1%) and +7-14% clean.
+- **Pacing does not fix stock CC** (no improvement, slight regression).
+- **The recovery-machinery ceiling** — ~15-21 Mbps at 5% loss even with a
+  forced 64-256 KB window — is the real common limit, ~17x below QUIC on
+  the same emulated path. Closing it requires recovery-machinery work
+  (per-ack repair, RTO floor, reassembly HOL), not congestion-control work.
 
 ## Bottom line for the masque-vpn backup-transport decision
 
-- **Degraded-path backup** (the usual reason to switch to a backup): QUIC —
-  already the main project's transport — still wins, but with the fork the
-  picture changes materially: stock 5.1/1.6/0.8 Mbps becomes ~70 Mbps at
-  1/5/10% loss (WAN MTU 1200) with either CUBIC or mere pacing. A patched
-  SCTP is a plausible degraded-path fallback at ~5x below QUIC, and a
-  strong one if an upstream PR lands.
-- **Clean-but-filtered path** (DPI mangles/kills TCP or known VPN protocols,
-  but the raw UDP path itself is clean): tuned SCTP-over-UDP is viable —
-  reliable, byte-perfect, multistreaming, and on clean links much faster
-  than quic-go in our loopback runs (1191 fork / 771 tuned-MTU4000 vs
-  374 Mbps) thanks to simpler framing. This is the remaining niche worth
-  the WAN stage.
-- The fork (`experiments/cc-fork.patch`: CUBIC + pacing + adaptive step,
-  env-gated) is small enough to carry, and strong enough (with our
-  benchmark data) for upstream PRs to pion/sctp.
+- **Degraded-path backup**: QUIC wins decisively. Even fully-tuned SCTP
+  (floor + rto200) reaches ~20 Mbps at 5% loss on a path where QUIC does
+  359 — and a heavy loss regime is precisely when a backup engages. Stock
+  SCTP (~1 Mbps) is unusable there.
+- **Clean-but-filtered path**: SCTP-over-UDP remains viable — genuine clean
+  numbers are 371-422 Mbps vs quic-go's 374 on loopback (comparable; the
+  earlier "3x faster" claims were contamination), with reliability and
+  multistreaming intact. MTU 4000+ (where datagrams allow) gives a genuine
+  771 Mbps.
+- Upstream PR #545 (CUBIC) keeps a modest, honest pitch: +36-40% at 1%
+  loss, +7-14% clean, standards-aligned, config-gated; it does not change
+  the 5-10% loss regime, which is machinery-bound.

@@ -31,11 +31,17 @@ RTT-under-load / loss (1%, 5%, 10%) / NAT scenarios. Full data:
 
 **Key finding — loss kills pion/sctp (and what actually fixes it):**
 
-| Loss | SCTP over UDP | SCTP tuned | CUBIC fork (MTU 1200) | QUIC (quic-go) |
+| Loss | SCTP over UDP | + floor64K + rto200 | + CUBIC (same knobs) | QUIC (quic-go) |
 |---|---|---|---|---|
-| 1% | 5.1 Mbps | 23 Mbps | **71.7 Mbps** | 357 Mbps |
-| 5% | 1.7 Mbps | 20 Mbps | **68.5 Mbps** | 359 Mbps |
-| 10% | 0.8 Mbps | 16 Mbps | **73.5 Mbps** | 363 Mbps |
+| 1% | 5.1 Mbps | — | 5.8-7.6 Mbps | 357 Mbps |
+| 5% | ~1 Mbps ¹ | **20.6 Mbps** | **20.7 Mbps** | 359 Mbps |
+| 10% | 0.4 Mbps ¹ | — | 0.8-1.0 Mbps ¹ | 363 Mbps |
+
+¹ At 5-10% loss with the default 1 s RTO floor, 10 s runs are a heavy-tailed
+lottery (same-config spread up to ~6x). See the erratum in
+[experiments/README.md](experiments/README.md): the fork-era numbers first
+published here (~70 Mbps "CUBIC band") were a stale-server measurement
+artifact, corrected after re-measurement with verified isolation.
 
 Root cause and the tuning recipe are analyzed in depth in
 [docs/loss-analysis.md](docs/loss-analysis.md): the collapse comes from
@@ -47,17 +53,18 @@ knobs (`-rto-min -ca-step -min-cwnd -fast-rtx-wnd -mtu`) are wired into both
 binaries; the tuning matrix is reproducible via `scripts/run_tuning.sh`
 (results in `results/RESULTS_TUNING.md`).
 
-Beyond tuning, a local pion/sctp fork implements three structural fixes
-(`experiments/cc-fork.patch`, env-gated): an adaptive CA step
-(`SCTP_ADAPTIVE_STEP=1`), an RFC 9438 CUBIC port (`SCTP_CUBIC=1`), and
-token-bucket pacing (`SCTP_PACING=1`). CUBIC lifts WAN-realistic MTU-1200
-throughput under 1-10% loss to ~70 Mbps (loss-rate-insensitive), ×14-87 over
-stock; pacing alone lifts stock CC 44x at 5% loss (1.6 → 70.6 Mbps) —
-apparently by unlocking pion's pendingQueue-gated window growth (hypothesis,
-see loss-analysis.md); the fixed CUBIC fork also reaches 1191 Mbps on a
-clean loopback (vs ~316 stock, 374 quic-go). Remaining ~5x gap to QUIC under
-loss is per-ack recovery/CC granularity. Measured data:
-[results/RESULTS_FORK.md](results/RESULTS_FORK.md).
+Beyond tuning, a local pion/sctp fork implements three structural
+experiments (`experiments/cc-fork.patch`, env-gated): an adaptive CA step,
+an RFC 9438 CUBIC port, and token-bucket pacing. Corrected measurements
+(see the erratum) show: **CUBIC speeds regrowth between cuts** (+36-40% at
+1% loss, +7-14% clean) but is **identical to stock once the window floor +
+sane RTO are applied** (20.7 vs 20.6 Mbps @5%); **pacing does not improve
+stock CC**. The genuine levers under loss are `-min-cwnd` and `-rto-min`;
+the hard limit is a recovery-machinery ceiling of ~20 Mbps at 5% loss
+(vs QUIC's 359 on the same path). Validated data:
+`results/clean-rerun.jsonl`, `results/ceiling.jsonl`; CUBIC went upstream
+as [pion/sctp#545](https://github.com/pion/sctp/pull/545) with corrected
+numbers.
 
 **Implication for the main project:** a backup transport is typically switched
 to *because* the primary path has degraded. On degraded links pion/sctp is

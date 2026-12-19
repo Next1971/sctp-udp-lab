@@ -376,6 +376,11 @@ func download(a *association, d *demux, o Options, ping bool) (map[string]any, e
 		"mbps":      round3(jsonres.Mbps(recv.Load(), elapsed)),
 		"elapsed_s": round3(elapsed.Seconds()),
 	}
+	if doneMsg.CwndMax > 0 {
+		res["cwnd_min"] = doneMsg.CwndMin
+		res["cwnd_avg"] = doneMsg.CwndAvg
+		res["cwnd_max"] = doneMsg.CwndMax
+	}
 	if ping {
 		<-pingDone
 		sorted := jsonres.SortedClone(pingRes.rtts)

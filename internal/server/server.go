@@ -191,8 +191,45 @@ func (s *session) startRun(run *wire.Control) {
 			}(st)
 		}
 		go func() {
+			// Sample the sender cwnd while the run is active: min/avg/max
+			// tell whether the window (not the recovery machinery) binds.
+			sampleStop := make(chan struct{})
+			resCh := make(chan [3]uint32, 1)
+			go func() {
+				t := time.NewTicker(50 * time.Millisecond)
+				defer t.Stop()
+				var mn, mx, sum, n uint32
+				for {
+					select {
+					case <-sampleStop:
+						if n == 0 {
+							resCh <- [3]uint32{}
+							return
+						}
+						resCh <- [3]uint32{mn, sum / n, mx}
+						return
+					case <-t.C:
+						c := s.assoc.CWND()
+						if n == 0 {
+							mn, mx = c, c
+						} else {
+							if c < mn {
+								mn = c
+							}
+							if c > mx {
+								mx = c
+							}
+						}
+						sum += c
+						n++
+					}
+				}
+			}()
 			wg.Wait()
-			s.send(&wire.Control{Type: wire.TypeDone, Bytes: sent.Load()})
+			close(sampleStop)
+			stats := <-resCh
+			s.send(&wire.Control{Type: wire.TypeDone, Bytes: sent.Load(),
+				CwndMin: stats[0], CwndAvg: stats[1], CwndMax: stats[2]})
 		}()
 	case "up":
 		s.mu.Lock()
