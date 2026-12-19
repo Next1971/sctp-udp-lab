@@ -104,3 +104,23 @@ MTU 1200 and 4000 matched stock exactly (20.0 vs 19.6 and 69.7 vs 69.7
 Mbps @5% loss). The TLR limiter gates sends only during tail-loss recovery
 episodes and does not bind when cwnd itself is pinned low. TLR was reverted
 to stock inside the cc-fork above (the experiments are independent of it).
+
+## upstream-cubic branch (PR candidate, 2026-12-19)
+
+`https://github.com/Next1971/sctp/tree/cubic-congestion-control` — the CUBIC
+experiment ported to upstream quality: `Config.EnableCubic` +
+`WithEnableCubic` option (pion API style, default off), helpers in a separate
+`cubic.go`, and a `cubic_test.go` unit suite. Full upstream test suite passes.
+
+End-to-end benchmark of the actual PR branch (same conditions as above;
+`results/upstream-cubic.jsonl`):
+
+| Config                     | 1% loss | 5% loss | 10% loss | clean (direct) |
+|---|---|---|---|---|
+| PR branch, EnableCubic=true | 65.3 | 75.6 | 72.6 Mbps | 896 Mbps |
+| stock v1.12.3 (reference)   | 5.1 | 1.6 | 0.8 Mbps | ~316 Mbps |
+
+(The "stock" control run of this batch was invalidated by a port-bind race
+with the previous run's server — the measured 69 Mbps was the leftover CUBIC
+server; the reference stock row is the v1.12.3 published matrix, whose CC
+code is line-identical to current main.)
