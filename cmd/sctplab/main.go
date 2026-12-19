@@ -73,12 +73,26 @@ func cmdServer(args []string) error {
 	rwnd := fs.Uint64("rwnd", 4<<20, "advertised receive buffer, bytes")
 	mtu := fs.Uint64("mtu", 1200, "SCTP packet MTU")
 	peerTTL := fs.Duration("peer-ttl", 5*time.Minute, "idle peer reaping timeout")
+	rtoMin := fs.Float64("rto-min", 0, "min RTO in ms (0 = pion default 1000)")
+	rtoMax := fs.Float64("rto-max", 0, "max RTO in ms (0 = pion default 60000)")
+	minCwnd := fs.Uint64("min-cwnd", 0, "cwnd floor, bytes (0 = pion default)")
+	caStep := fs.Uint64("ca-step", 0, "congestion-avoidance cwnd step, bytes (0 = MTU)")
+	fastRtx := fs.Uint64("fast-rtx-wnd", 0, "fast-retransmit burst window, bytes (0 = MTU)")
+	noBlockWrite := fs.Bool("no-block-write", false, "do not block app writes on send-queue drain")
+	noInterleaving := fs.Bool("no-interleaving", false, "disable I-DATA interleaving")
 	fs.Parse(args)
 	return server.Run(server.Options{
-		Addr:    *addr,
-		MaxRwnd: uint32(*rwnd),
-		MTU:     uint32(*mtu),
-		IdleTTL: *peerTTL,
+		Addr:           *addr,
+		MaxRwnd:        uint32(*rwnd),
+		MTU:            uint32(*mtu),
+		IdleTTL:        *peerTTL,
+		RTOMinMS:       *rtoMin,
+		RTOMaxMS:       *rtoMax,
+		MinCwnd:        uint32(*minCwnd),
+		CwndCAStep:     uint32(*caStep),
+		FastRtxWnd:     uint32(*fastRtx),
+		NoBlockWrite:   *noBlockWrite,
+		NoInterleaving: *noInterleaving,
 	})
 }
 
@@ -95,6 +109,14 @@ func cmdClient(args []string) error {
 	out := fs.String("out", "", "JSONL results file (append)")
 	label := fs.String("label", "", "result label")
 	rwnd := fs.Uint64("rwnd", 4<<20, "advertised receive buffer, bytes")
+	cMtu := fs.Uint64("mtu", 1200, "SCTP packet MTU")
+	rtoMin := fs.Float64("rto-min", 0, "min RTO in ms (0 = pion default 1000)")
+	rtoMax := fs.Float64("rto-max", 0, "max RTO in ms (0 = pion default 60000)")
+	minCwnd := fs.Uint64("min-cwnd", 0, "cwnd floor, bytes (0 = pion default)")
+	caStep := fs.Uint64("ca-step", 0, "congestion-avoidance cwnd step, bytes (0 = MTU)")
+	fastRtx := fs.Uint64("fast-rtx-wnd", 0, "fast-retransmit burst window, bytes (0 = MTU)")
+	noBlockWrite := fs.Bool("no-block-write", false, "do not block app writes on send-queue drain")
+	noInterleaving := fs.Bool("no-interleaving", false, "disable I-DATA interleaving")
 	fs.Parse(args)
 	return client.Run(client.Options{
 		Server:    *serverAddr,
@@ -108,6 +130,15 @@ func cmdClient(args []string) error {
 		Out:       *out,
 		Label:     *label,
 		MaxRwnd:   uint32(*rwnd),
+
+		MTU:            uint32(*cMtu),
+		RTOMinMS:       *rtoMin,
+		RTOMaxMS:       *rtoMax,
+		MinCwnd:        uint32(*minCwnd),
+		CwndCAStep:     uint32(*caStep),
+		FastRtxWnd:     uint32(*fastRtx),
+		NoBlockWrite:   *noBlockWrite,
+		NoInterleaving: *noInterleaving,
 	})
 }
 

@@ -29,6 +29,17 @@ type Options struct {
 	Out       string // JSONL results file
 	Label     string
 	MaxRwnd   uint32
+
+	// SCTP tuning knobs (both sides should match in A/B runs; for -dir down
+	// the server sender rules — see sctplab server flags).
+	MTU            uint32
+	RTOMinMS       float64
+	RTOMaxMS       float64
+	MinCwnd        uint32
+	CwndCAStep     uint32
+	FastRtxWnd     uint32
+	NoBlockWrite   bool
+	NoInterleaving bool
 }
 
 const (
@@ -98,12 +109,27 @@ func dial(o Options) (*association, error) {
 	udp.SetReadBuffer(4 << 20)
 	udp.SetWriteBuffer(4 << 20)
 	a := &association{udp: udp}
+	mtu := o.MTU
+	if mtu == 0 {
+		mtu = 1200
+	}
 	cfg := sctp.Config{
 		NetConn:              udp,
 		MaxReceiveBufferSize: o.MaxRwnd,
 		MaxMessageSize:       msgSizeMax,
-		BlockWrite:           true,
-		MTU:                  1200,
+		BlockWrite:           !o.NoBlockWrite,
+		MTU:                  mtu,
+		RTOMax:               o.RTOMaxMS,
+		MinCwnd:              o.MinCwnd,
+		CwndCAStep:           o.CwndCAStep,
+		FastRtxWnd:           o.FastRtxWnd,
+	}
+	opts := []sctp.ClientOption{cfg}
+	if o.RTOMinMS > 0 {
+		opts = append(opts, sctp.WithRTOMin(o.RTOMinMS))
+	}
+	if o.NoInterleaving {
+		opts = append(opts, sctp.WithEnableInterleaving(false))
 	}
 	type res struct {
 		assoc *sctp.Association
@@ -112,7 +138,7 @@ func dial(o Options) (*association, error) {
 	ch := make(chan res, 1)
 	t0 := time.Now()
 	go func() {
-		assoc, err := sctp.Client(cfg)
+		assoc, err := sctp.ClientWithOptions(opts...)
 		ch <- res{assoc, err}
 	}()
 	var assoc *sctp.Association

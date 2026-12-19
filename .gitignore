@@ -1,3 +1,5 @@
 bin/
 *.exe
 results/*.log
+pion-sctp-tlr/
+bin/

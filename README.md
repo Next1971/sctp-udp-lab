@@ -29,18 +29,23 @@ RTT-under-load / loss (1%, 5%, 10%) / NAT scenarios. Full data:
   (1–64 KB), ~310 Mbps upload; comparable to QUIC (~360 Mbps) under the same
   conditions.
 
-**Key finding — loss kills pion/sctp:**
+**Key finding — loss kills pion/sctp (and what helps):**
 
-| Loss | SCTP over UDP | QUIC (quic-go) |
-|---|---|---|
-| 1% | 5.1 Mbps | 357 Mbps |
-| 5% | 1.7 Mbps | 359 Mbps |
-| 10% | 0.8 Mbps | 363 Mbps |
+| Loss | SCTP over UDP | SCTP tuned | SCTP tuned, MTU 4000 | QUIC (quic-go) |
+|---|---|---|---|---|
+| 1% | 5.1 Mbps | 23 Mbps | 89.7 Mbps | 357 Mbps |
+| 5% | 1.7 Mbps | 20 Mbps | 69.7 Mbps | 359 Mbps |
+| 10% | 0.8 Mbps | 16 Mbps | — | 363 Mbps |
 
-The pion/sctp congestion control is tuned for clean WebRTC channels: under
-loss the congestion window pins at the initial 4380 bytes and effectively only
-RTO-driven retransmission remains. QUIC keeps a full congestion controller and
-does not collapse.
+Root cause and the tuning recipe are analyzed in depth in
+[docs/loss-analysis.md](docs/loss-analysis.md): the collapse comes from
+WebRTC-oriented congestion-control defaults (cwnd resets to 1×MTU on RTO,
+MTU-sized regrowth steps, 1000 ms RTO floor) — not from the TLR burst
+limiter, which a fork experiment
+([experiments/](experiments/README.md)) definitively ruled out. All tuning
+knobs (`-rto-min -ca-step -min-cwnd -fast-rtx-wnd -mtu`) are wired into both
+binaries; the tuning matrix is reproducible via `scripts/run_tuning.sh`
+(results in `results/RESULTS_TUNING.md`).
 
 **Implication for the main project:** a backup transport is typically switched
 to *because* the primary path has degraded. On degraded links pion/sctp is
@@ -103,6 +108,11 @@ go build -o bin/quicbench ./cmd/quicbench
 | `sctplab bench-udp` / `bench-tcp` | raw baselines |
 | `quicbench server/client` | QUIC: `-mode throughput\|latency` |
 | `sctplab report` | JSONL → `results/RESULTS.md` |
+
+CC tuning flags (client and server; for `-dir down` runs the **server** is the
+bulk sender, so its flags rule): `-rto-min -rto-max -min-cwnd -ca-step
+-fast-rtx-wnd -mtu -no-block-write -no-interleaving` — see
+[docs/loss-analysis.md](docs/loss-analysis.md) for what each one does.
 
 ## Full local matrix
 

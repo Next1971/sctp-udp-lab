@@ -1,0 +1,16 @@
+--- a/association.go	(pion/sctp v1.12.3 stock)
++++ b/association.go	(TLR burst cap lifted)
+@@ -198,11 +198,11 @@
+ 	// Default burst limits.
+-	tlrBurstDefaultFirstRTT = 16 // 4.0 MTU
+-	tlrBurstDefaultLaterRTT = 8  // 2.0 MTU
++	tlrBurstDefaultFirstRTT = 1024 // 256.0 MTU (patched: lifted TLR burst cap)
++	tlrBurstDefaultLaterRTT = 512  // 128.0 MTU (patched)
+ 
+ 	// Minimum burst limits.
+-	tlrBurstMinFirstRTT = 8 // 2.0 MTU
+-	tlrBurstMinLaterRTT = 5 // 1.25 MTU
++	tlrBurstMinFirstRTT = 256 // 64.0 MTU (patched)
++	tlrBurstMinLaterRTT = 128 // 32.0 MTU (patched)
+ 
+ 	// Adaptation steps.

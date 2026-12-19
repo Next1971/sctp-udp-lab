@@ -17,10 +17,17 @@ import (
 
 // Options configure the server.
 type Options struct {
-	Addr    string
-	MaxRwnd uint32
-	MTU     uint32
-	IdleTTL time.Duration // idle peer reaping
+	Addr           string
+	MaxRwnd        uint32
+	MTU            uint32
+	IdleTTL        time.Duration // idle peer reaping
+	RTOMinMS       float64       // 0 = pion default (1000)
+	RTOMaxMS       float64       // 0 = pion default (60000)
+	MinCwnd        uint32        // 0 = pion default
+	CwndCAStep     uint32        // 0 = pion default (MTU per CA ack round)
+	FastRtxWnd     uint32        // 0 = pion default (MTU-sized fast rtx bursts)
+	NoBlockWrite   bool          // do not block app writes on send-queue drain
+	NoInterleaving bool          // disable I-DATA interleaving (pion default: on)
 }
 
 // Run listens and serves until the process is stopped.
@@ -35,8 +42,8 @@ func Run(o Options) error {
 	}
 	defer pc.Close()
 	mux := udpmux.New(pc, udpmux.WithIdleTTL(o.IdleTTL))
-	log.Printf("server: listening on %s (SCTP over UDP, rwnd=%d mtu=%d)",
-		pc.LocalAddr(), o.MaxRwnd, o.MTU)
+	log.Printf("server: listening on %s (SCTP over UDP, rwnd=%d mtu=%d rto-min=%.0fms min-cwnd=%d ca-step=%d fast-rtx=%d)",
+		pc.LocalAddr(), o.MaxRwnd, o.MTU, o.RTOMinMS, o.MinCwnd, o.CwndCAStep, o.FastRtxWnd)
 	for {
 		peer, err := mux.Accept()
 		if err != nil {
@@ -54,10 +61,21 @@ func handlePeer(peer *udpmux.PeerConn, o Options) {
 		NetConn:              peer,
 		MaxReceiveBufferSize: o.MaxRwnd,
 		MaxMessageSize:       1 << 20,
-		BlockWrite:           true,
+		BlockWrite:           !o.NoBlockWrite,
 		MTU:                  o.MTU,
+		RTOMax:               o.RTOMaxMS,
+		MinCwnd:              o.MinCwnd,
+		CwndCAStep:           o.CwndCAStep,
+		FastRtxWnd:           o.FastRtxWnd,
 	}
-	assoc, err := sctp.Server(cfg)
+	opts := []sctp.ServerOption{cfg}
+	if o.RTOMinMS > 0 {
+		opts = append(opts, sctp.WithRTOMin(o.RTOMinMS))
+	}
+	if o.NoInterleaving {
+		opts = append(opts, sctp.WithEnableInterleaving(false))
+	}
+	assoc, err := sctp.ServerWithOptions(opts...)
 	if err != nil {
 		log.Printf("server: %s: association failed: %v", peer.RemoteAddr(), err)
 		return
