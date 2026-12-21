@@ -6,6 +6,7 @@ package sctp
 import (
 	"sync/atomic"
 	"testing"
+	"time"
 )
 
 // newBbrTestAssoc returns an Association with just enough state for the
@@ -17,6 +18,7 @@ func newBbrTestAssoc(mtu uint32) *Association {
 	a.setRWND(4 << 20)
 	a.srtt.Store(float64(0)) // SRTT() would panic on a nil atomic.Value
 	a.bbrEnabled = true
+	a.paceEnabled = true // production init sets this for SCTP_BBR=1
 	a.bbrPacingGain = bbrStartupPacingGain
 
 	return a
@@ -153,5 +155,28 @@ func TestBBRPacingRateFromBw(t *testing.T) {
 	b := newBbrTestAssoc(1200)
 	if got := b.paceRateLocked(); got < 0 {
 		t.Fatalf("pacing rate negative before first sample: %f", got)
+	}
+}
+
+// TestBBRStartupUnpaced verifies that STARTUP bypasses the token bucket
+// (breaks the pacer-timer fixed point); PROBE_BW must respect it.
+func TestBBRStartupUnpaced(t *testing.T) {
+	a := newBbrTestAssoc(1200)
+	a.bbrState = bbrStateStartup
+	if !a.paceTakeLocked(65536) {
+		t.Fatal("STARTUP must bypass the pacing bucket")
+	}
+	a.bbrState = bbrStateProbeBW
+	// Give the pacer a real rate to work with (bw sample + srtt ring),
+	// otherwise the bucket is bypassed as "no rate estimate yet".
+	a.bbrRecordRate(1_000_000)
+	for i := 0; i < bbrSrttLen; i++ {
+		a.bbrSrttRing[i] = 20.0
+	}
+	a.srtt.Store(20.0)
+	a.paceTokens = 0
+	a.paceLast = time.Now()
+	if a.paceTakeLocked(1200) {
+		t.Fatal("PROBE_BW must respect the pacing bucket")
 	}
 }

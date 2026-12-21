@@ -206,7 +206,7 @@
  		a.log.Tracef("[%s] updated cwnd=%d ssthresh=%d inflight=%d (RTO)",
  			a.name, a.CWND(), a.ssthresh, a.inflightQueue.getNumBytes())
  		// If not in Fast Recovery, enter Fast Recovery and mark the highest outstanding TSN as the Fast Recovery exit point.
-@@ -5529,3 +5639,334 @@
+@@ -5529,3 +5639,355 @@
  
  	return init.marshal()
  }
@@ -322,6 +322,14 @@
 +	if !a.paceEnabled {
 +		return true
 +	}
++	if a.bbrEnabled && a.bbrState == bbrStateStartup {
++		// Fork: STARTUP is unpaced. Pacing at bw x gain with a coarse
++		// (~1 ms) OS timer quantizes sub-millisecond-RTT paths to one
++		// window per tick and locks the rate estimate at that fixed
++		// point. Let the window feedback drive STARTUP instead; pacing
++		// resumes in DRAIN/PROBE_BW where the rates are sustainable.
++		return true
++	}
 +	tokens := a.paceRefillLocked(time.Now())
 +	if tokens >= float64(cost) {
 +		a.paceTokens = tokens - float64(cost)
@@ -375,6 +383,8 @@
 +//   - the control loop fires from the cumulative-ack hook and rounds
 +//     advance on an SRTT clock;
 +//   - PROBE_BW pacing-gain cycle: [1.25, 0.75, 1, 1, 1, 1, 1, 1].
++
++var bbrDebug = os.Getenv("SCTP_BBR_DEBUG") == "1"
 +
 +const (
 +	bbrBwLen   = 10 // delivery-rate samples in the max filter (~10 RTT)
@@ -433,6 +443,10 @@
 +	}
 +	a.bbrBwRing[a.bbrBwIdx%bbrBwLen] = rate
 +	a.bbrBwIdx++
++	if bbrDebug {
++		fmt.Fprintf(os.Stderr, "[BBR %s] sample#%d rate=%.3e state=%d rounds=%d cwnd=%d\n",
++			a.name, a.bbrBwIdx, rate, a.bbrState, a.bbrRounds, a.CWND()) //nolint:forbidigo
++	}
 +}
 +
 +// bbrStartupPlateau reports whether the three most recent rate samples
@@ -472,6 +486,9 @@
 +			a.bbrPacingGain = bbrDrainPacingGain
 +		}
 +	case bbrStateDrain:
++		if bbrDebug {
++			fmt.Fprintf(os.Stderr, "[BBR %s] DRAIN round %d\n", a.name, a.bbrRounds) //nolint:forbidigo
++		}
 +		if a.bbrRounds >= bbrDrainRounds {
 +			a.bbrState = bbrStateProbeBW
 +			a.bbrRounds = 0
@@ -490,6 +507,10 @@
 +func (a *Association) bbrApplyWindow() {
 +	bw := a.bbrBwEstimate()
 +	rttMs := a.bbrMinRTTMs()
++	if bbrDebug {
++		fmt.Fprintf(os.Stderr, "[BBR %s] apply bw=%.3e rtt=%.3fms cwnd=%d rwnd=%d inflight=%d\n",
++			a.name, bw, rttMs, a.CWND(), a.RWND(), a.inflightQueue.getNumBytes()) //nolint:forbidigo
++	}
 +	if bw <= 0 || rttMs <= 0 {
 +		return
 +	}

@@ -170,3 +170,50 @@ Mbps at 1/5/10%, stock clean ~371, floor+rto200 20.6 @5%):**
 
 Measured outcomes: see the "BBRv1-lite measured" section below (filled
 after the runs; the predictions above are not edited afterwards).
+
+### BBRv1-lite measured (loopback, 2026-12-21) — predictions vs outcomes
+
+Loopback matrix (hygiene protocol: unique per-run ports, bind check,
+telemetry sentinel; all runs byte-perfect; raw data
+`results/bbr-loopback.jsonl`). First batch, then a STARTUP-unpaced fix
+(see below) and a second batch (`bbrv2-*`):
+
+| Case (MTU 1200, 16 KB msgs) | registered prediction | measured (v1) | measured (v2, STARTUP unpaced) | stock ref |
+|---|---|---|---|---|
+| clean loopback | 250-450 Mbps | 34.9-42.7 | 32.4-32.6 | 259-371 |
+| 1% loss | (part of band) | 9.8-9.9 | 8.5 | 5.4 |
+| 5% loss | 10-30 Mbps | 6.9-8.3 | 5.3-5.8 | 0.9-1.8 |
+| 10% loss | >= 5 | 2.8-3.8 | 2.6 | 0.4 |
+| tp-ping tail | better than stock | p99 32 ms @34 Mbps | p99 16 ms @31 Mbps | stock loopback p99 11 ms @305 Mbps |
+
+Predictions 1-4 missed. Under loss BBR is 3-9x over stock (window no
+longer cut), but below the floor+rto200 reference (20.6 @5%) and below
+the registered band — the "implementation too coarse" branch registered
+in advance.
+
+**Root cause, evidenced by the SCTP_BBR_DEBUG trace** (one clean run):
+
+- STARTUP (unpaced after the fix): bandwidth estimate correctly climbs
+  to ~4.3e7 B/s (~344 Mbps, stock-level), cwnd 27-35 KB. The window
+  model and rate estimation work.
+- The collapse starts exactly when pacing engages (DRAIN): achieved
+  rate falls to ~1/3 of the pacing rate, and PROBE_BW then ratchets
+  down for the rest of the run (samples 4.3e7 -> 1.4-4.6e6 B/s, cwnd
+  5-7 KB, 386 rounds).
+
+Mechanism: the token-bucket pacer's minimum wake interval (500 us
+clamp; Windows timer tick ~1 ms) cannot sustain sub-millisecond-RTT
+loopback sends — achieved < paced by ~3x, the windowed-max filter
+re-learns the throttled rate, and the feedback loop ratchets down. The
+STARTUP-unpaced change (pacing engages from DRAIN) did not help because
+the collapse happens after STARTUP anyway; it is kept as a correctness
+improvement for the fixed point (with a regression test).
+
+Conclusion: **loopback (RTT 0.3-0.5 ms) is a structurally invalid
+environment for paced CC on Windows** — the decisive test for BBR-on-
+SCTP is the WAN path (RTT ~55 ms >> timer tick), where the quantization
+artifact vanishes and where the original motivation (non-congestive
+loss on a real path) actually lives. WAN stage: next.
+
+The BBR debug instrumentation is env-gated (`SCTP_BBR_DEBUG=1`, stderr)
+and kept for the WAN run.
