@@ -1,0 +1,21 @@
+2026/12/21 17:34:35 server: listening on [::]:9891 (SCTP over UDP, rwnd=4194304 mtu=1200 rto-min=0ms min-cwnd=0 ca-step=0 fast-rtx=0)
+2026/12/21 17:35:43 server: peer 5.227.30.77:51386 connected
+2026/12/21 17:35:43 server: 5.227.30.77:51386: association established
+2026/12/21 17:35:56 server: peer 5.227.30.77:51387 connected
+2026/12/21 17:35:56 server: 5.227.30.77:51387: association established
+2026/12/21 17:36:09 server: peer 5.227.30.77:57316 connected
+2026/12/21 17:36:09 server: 5.227.30.77:57316: association established
+2026/12/21 17:36:33 server: peer 5.227.30.77:61195 connected
+2026/12/21 17:36:33 server: 5.227.30.77:61195: association established
+2026/12/21 17:36:51 server: peer 5.227.30.77:61197 connected
+2026/12/21 17:36:51 server: 5.227.30.77:61197: association established
+2026/12/21 17:37:10 server: peer 5.227.30.77:49532 connected
+2026/12/21 17:37:10 server: 5.227.30.77:49532: association established
+2026/12/21 17:37:31 server: peer 5.227.30.77:61568 connected
+2026/12/21 17:37:31 server: 5.227.30.77:61568: association established
+2026/12/21 17:37:50 server: peer 5.227.30.77:49536 connected
+2026/12/21 17:37:50 server: 5.227.30.77:49536: association established
+2026/12/21 17:38:08 server: peer 5.227.30.77:57835 connected
+2026/12/21 17:38:08 server: 5.227.30.77:57835: association established
+2026/12/21 17:39:10 server: peer 5.227.30.77:65141 connected
+2026/12/21 17:39:10 server: 5.227.30.77:65141: association established

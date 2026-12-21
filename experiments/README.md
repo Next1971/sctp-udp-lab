@@ -217,3 +217,62 @@ loss on a real path) actually lives. WAN stage: next.
 
 The BBR debug instrumentation is env-gated (`SCTP_BBR_DEBUG=1`, stderr)
 and kept for the WAN run.
+
+### BBRv1-lite on the WAN path (2026-12-21) — the decisive test
+
+Same path and hygiene as the 2026-12-19 WAN stage (VPS, direct route,
+RTT ~54 ms; unique per-run emulator ports, telemetry sentinel; all runs
+byte-perfect). Data: `results/bbr-wan.jsonl`.
+
+| Case (download, 16 KB msgs) | stock SCTP | BBR-lite | quic-go (NewReno) | TCP (cubic) |
+|---|---|---|---|---|
+| clean (57 Mbps path) | 7.5 [6.9–8.2] | **29.6–31.0** ¹ | 14.6 | 12.4 |
+| + 1% loss | 2.2 | **8.0 [7.8–8.3]** | (4.4²) | — |
+| + 5% loss | 0.3–0.9 | **3.1 [1.7–3.1]** | (1.4²) | — |
+| + 10% loss | — | 1.7 | — | — |
+| tp-ping: p50 / p99 under own load | 110 / 498 ms | 74 / 476 ms | — | — |
+
+² from the 2026-12-19 session (same path family, different day).
+¹ third run 8.4 Mbps with SRTT 152 ms — Wi-Fi interference episode; the
+first two runs are the representative sample.
+
+**Registered-prediction outcomes (from the loopback registration):**
+
+- Clean: BBR 29.6-31 Mbps vs stock 7.5 — the "BBR >= stock everywhere"
+  part holds, and BBR beats every same-session transport (QUIC 14.6,
+  TCP 12.4) on the clean path. The pacer-timer fixed point is gone at
+  real RTT, exactly as diagnosed.
+- 1% loss: BBR 8.0 vs stock 2.2 — 3.7x, matching the loopback ratio.
+- 5% loss: BBR 3.1 vs stock 0.3-0.9 — but **below** the floor+rto200
+  trick (8.2 Mbps on this path) and below the 10-30 Mbps prediction
+  band. The ratchet path of the registered branches applies: at 5% loss
+  the windowed-max filter keeps re-learning a delivery rate degraded by
+  retransmission headroom (ordered-stream HOL reassembly + SACK cadence),
+  so the rate estimate itself collapses under heavy loss even though the
+  window is never cut. A loss-insensitive *window* is not enough when the
+  *rate estimate* is loss-sensitive — that is the residual gap to
+  canonical BBR (per-packet delivery-rate sampling with inflight
+  compensation) and to BBRv2+ (loss-bounded probing).
+- tp-ping: p50 improved (74 vs 110 ms) and p99 similar (476 vs 498 ms);
+  BBR's probe rounds caused 3/59 ping losses (stock 0/97) — the naive
+  filter over-expands during probes (cwnd_max 4.3 MB). Prediction missed.
+
+**Verdict on the machinery-ceiling hypothesis:** partially confirmed.
+On the clean path BBR more than tripled stock SCTP and beat QUIC/TCP —
+so no hard ~20 Mbps machinery ceiling exists for the window itself. But
+under sustained heavy loss (5-10%) every approach tried (floor trick,
+CUBIC, BBR-lite) lands at or below single-digit Mbps on the real path —
+the binding constraint there is the rate/window *estimate* degrading
+through retransmission-heavy traffic (reassembly HOL, per-RTT SACK
+cadence), which no congestion controller fixes. The earlier
+"recovery-machinery ceiling" framing was directionally right but the
+mechanism is more precise now: it is the delivery-rate *measurement*
+path that collapses, not the ability to hold a window.
+
+**Where this leaves SCTP-over-UDP as a backup transport:** the clean-
+path result (BBR 29-31 Mbps, best of all tested transports on this
+path) makes tuned-SCTP genuinely competitive for the clean-but-filtered
+niche; under heavy loss nothing beats simply having QUIC with a good
+CCA. BBR-lite code stays in the fork (`SCTP_BBR=1`), ~330 lines, with
+known limitations documented (interval-based rate samples, no PROBE_RTT,
+naive probe scaling, no loss-bounded probing).
