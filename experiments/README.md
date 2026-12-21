@@ -128,3 +128,45 @@ only tail-loss-recovery bursts and does not bind.
 upstream suite passes. **The PR description's benchmark table cited the
 invalid runs; corrected PR-branch numbers are in the table above**
 (pr-cubic rows) and are being posted upstream as a correction.
+
+## BBRv1-lite experiment (SCTP_BBR=1) — registered before measurement
+
+Motivated by external review (2026-12-20): the loss-collapse of any
+Reno-family CC on lossy paths is textbook (cwnd ≈ 1.22/sqrt(p)); the
+remedy is a CCA insensitive to non-congestive loss — BBR, delay-based CC.
+This experiment applies that remedy to SCTP itself, in the fork: a
+rate-based BBRv1-lite (window = 2x estimated BDP, loss never shrinks it,
+mandatory pacing at bw x gain) replacing the RFC 9260 growth logic behind
+`SCTP_BBR=1`.
+
+Implementation notes: interval-based rate samples (>= half-RTT spans) into
+a windowed-max filter; minRTT = min of recent SRTT samples (no PROBE_RTT
+phase); states STARTUP (gain 2.886, 25%-plateau exit, 30-round cap) ->
+DRAIN (0.75, 2 rounds) -> PROBE_BW (cycle 1.25/0.75/1...); fast
+retransmission and T3 retransmission keep running, only the window cuts
+are disabled; unit tests in the fork (plateau, transitions, hard cap,
+cwnd target, pacing rate).
+
+**Predictions registered before any BBR measurement (loopback, MTU 1200,
+16 KB msgs, link-emu +10 ms ±2 ms; validated baselines: stock 5.4/0.9/0.4
+Mbps at 1/5/10%, stock clean ~371, floor+rto200 20.6 @5%):**
+
+1. Clean loopback: BBR >= stock (>= 300 Mbps); token-bucket pacing costs
+   some headroom, so BBR lands in 250-450 Mbps.
+2. 5% loss: BBR lands in the 10-30 Mbps band. This is the decisive test
+   of the "recovery-machinery ceiling" claim (~15-21 Mbps with forced
+   windows): BBR below ~10 would mean even a loss-insensitive window
+   cannot reach the machinery ceiling (implementation too coarse);
+   BBR pinned at ~15-25 confirms the ceiling is machinery, not CC;
+   BBR > 35 refutes the ceiling claim and the floor-config explanation
+   wins.
+3. 10% loss: BBR >= 5 Mbps (above stock's 0.4, roughly the machinery
+   ceiling scaled for the higher loss).
+4. Latency under own load (tp-ping): BBR's bounded inflight should cut
+   the tail vs stock (stock loopback p99 ~6 ms idle-ish; WAN stock was
+   608 ms — measured for BBR on loopback and later WAN).
+5. Delivery stays byte-perfect (delivered == sent) in every BBR run:
+   retransmission must survive the decoupling from window cuts.
+
+Measured outcomes: see the "BBRv1-lite measured" section below (filled
+after the runs; the predictions above are not edited afterwards).

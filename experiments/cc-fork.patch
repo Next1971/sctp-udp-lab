@@ -8,7 +8,7 @@
  	"strings"
  	"sync"
  	"sync/atomic"
-@@ -210,6 +211,15 @@
+@@ -210,6 +211,16 @@
  	tlrGoodOpsResetThreshold = 16
  )
  
@@ -19,12 +19,13 @@
 +	envAdaptiveStep = os.Getenv("SCTP_ADAPTIVE_STEP") == "1"
 +	envCubic        = os.Getenv("SCTP_CUBIC") == "1"
 +	envPacing       = os.Getenv("SCTP_PACING") == "1"
++	envBbr          = os.Getenv("SCTP_BBR") == "1"
 +)
 +
  func getAssociationStateString(assoc uint32) string {
  	switch assoc {
  	case closed:
-@@ -324,6 +334,20 @@
+@@ -324,6 +335,35 @@
  	fastRtxWnd                uint32 // Send window for fast retransmit
  	cwndCAStep                uint32 // Step of congestion window increase at Congestion Avoidance
  
@@ -42,21 +43,38 @@
 +	paceTimer     *time.Timer
 +	paceThrottled bool // last gather pass stopped early due to tokens
 +
++	// Fork: BBRv1-lite state (env-gated, SCTP_BBR=1). Rate-based model:
++	// the window targets cwndGain x BDP and loss never shrinks it.
++	bbrEnabled    bool
++	bbrState      uint8             // 0 STARTUP, 1 DRAIN, 2 PROBE_BW
++	bbrPacingGain float64           // current pacing gain
++	bbrRounds     int               // rounds spent in the current state
++	bbrRoundT     time.Time         // start of the current pacing-gain round
++	bbrCycleIdx   int               // PROBE_BW gain-cycle position
++	bbrAckedSince uint64            // bytes acked since the last rate sample
++	bbrLastSample time.Time         // last rate-sample time
++	bbrBwRing     [bbrBwLen]float64 // windowed-max delivery rates (B/s)
++	bbrBwIdx      int
++	bbrSrttRing   [bbrSrttLen]float64 // recent SRTT samples (ms), minRTT proxy
++	bbrSrttIdx    int
++
  	// RTX & Ack timer
  	rtoMgr     *rtoManager
  	t1Init     *rtxTimer
-@@ -847,6 +871,10 @@
+@@ -847,6 +887,12 @@
  		minCwnd:                   cfg.MinCwnd,
  		fastRtxWnd:                cfg.FastRtxWnd,
  		cwndCAStep:                cfg.CwndCAStep,
 +		adaptiveStep:              envAdaptiveStep,
 +		cubicEnabled:              envCubic,
-+		paceEnabled:               envPacing,
++		paceEnabled:               envPacing || envBbr, // BBR is rate-based: pacing is mandatory
 +		paceLast:                  time.Now(),
++		bbrEnabled:                envBbr,
++		bbrPacingGain:             bbrStartupPacingGain,
  
  		myMaxNumOutboundStreams: math.MaxUint16,
  		myMaxNumInboundStreams:  math.MaxUint16,
-@@ -1196,6 +1224,9 @@
+@@ -1196,6 +1242,9 @@
  	a.ackTimer.close()
  	a.stopRackTimer()
  	a.stopPTOTimer()
@@ -66,7 +84,7 @@
  }
  
  func (a *Association) readLoop() {
-@@ -2356,6 +2387,11 @@
+@@ -2356,6 +2405,17 @@
  	a.setCWND(min32(4*a.MTU(), max32(2*a.MTU(), 4380)))
  	a.ssthresh = a.RWND()
  	a.partialBytesAcked, a.fastRecoverExitPoint, a.inFastRecovery = 0, 0, false
@@ -75,10 +93,29 @@
 +		a.paceTimer.Stop()
 +	}
 +	a.paceTokens, a.paceThrottled = 0, false
++	a.bbrState, a.bbrRounds, a.bbrCycleIdx, a.bbrAckedSince = 0, 0, 0, 0
++	a.bbrBwIdx, a.bbrSrttIdx = 0, 0
++	a.bbrBwRing = [bbrBwLen]float64{}
++	a.bbrSrttRing = [bbrSrttLen]float64{}
++	a.bbrPacingGain = bbrStartupPacingGain
++	a.bbrRoundT, a.bbrLastSample = time.Time{}, time.Time{}
  
  	a.rackHead, a.rackTail = nil, nil
  	a.rackReoWnd, a.rackMinRTT, a.rackKeepInflatedRecoveries = 0, 0, 0
-@@ -3171,8 +3207,18 @@
+@@ -3133,6 +3193,12 @@
+ 	}
+ 
+ 	// Update congestion control parameters
++	if a.bbrEnabled {
++		// Fork: BBR replaces the RFC 9260 growth logic entirely.
++		a.bbrOnAck(totalBytesAcked, time.Now())
++
++		return
++	}
+ 	if a.CWND() <= a.ssthresh { //nolint:nestif
+ 		// RFC 4960, sec 7.2.1.  Slow-Start
+ 		//   o  When cwnd is less than or equal to ssthresh, an SCTP endpoint MUST
+@@ -3171,8 +3237,18 @@
  		//      reset partial_bytes_acked to (partial_bytes_acked - cwnd).
  		if a.partialBytesAcked >= a.CWND() && a.pendingQueue.size() > 0 {
  			a.partialBytesAcked -= a.CWND()
@@ -99,22 +136,29 @@
  			a.log.Tracef("[%s] updated cwnd=%d ssthresh=%d acked=%d (CA)",
  				a.name, a.CWND(), a.ssthresh, totalBytesAcked)
  		}
-@@ -3230,7 +3276,13 @@
+@@ -3230,8 +3306,19 @@
  						//     last sent, according to the formula described in Section 7.2.3.
  						a.inFastRecovery = true
  						a.fastRecoverExitPoint = htna
 -						a.ssthresh = max32(a.CWND()/2, 4*a.MTU())
-+						if a.cubicEnabled {
+-						a.setCWND(a.ssthresh)
++						if a.bbrEnabled {
++							// Fork: BBR ignores loss for window purposes;
++							// the fast retransmission below still happens.
++						} else if a.cubicEnabled {
 +							// Fork: CUBIC multiplicative decrease (beta = 717/1024).
 +							a.cubicOnLoss()
 +							a.ssthresh = max32(a.CWND()*717/1024, 4*a.MTU())
 +						} else {
 +							a.ssthresh = max32(a.CWND()/2, 4*a.MTU())
 +						}
- 						a.setCWND(a.ssthresh)
++						if !a.bbrEnabled {
++							a.setCWND(a.ssthresh)
++						}
  						a.partialBytesAcked = 0
  						a.willRetransmitFast = true
-@@ -4138,6 +4190,15 @@
+ 
+@@ -4138,6 +4225,15 @@
  
  			chunkBytes := chunkPayload.chunkSizeInPacket()
  
@@ -130,7 +174,7 @@
  			// ensure MTU bundling matches bundleDataChunksIntoPackets().
  			addBytes := chunkBytes
  			if bytesInPacket == 0 {
-@@ -4195,6 +4256,11 @@
+@@ -4195,6 +4291,11 @@
  		a.notifyBlockWritable()
  	}
  
@@ -142,18 +186,27 @@
  	return chunks, sisToReset
  }
  
-@@ -4660,6 +4726,10 @@
+@@ -4660,8 +4761,17 @@
  		//      ssthresh = max(cwnd/2, 4*MTU)
  		//      cwnd = 1*MTU
  
-+		if a.cubicEnabled {
-+			// Fork: start a fresh CUBIC epoch before the window collapses.
-+			a.cubicOnLoss()
+-		a.ssthresh = max32(a.CWND()/2, 4*a.MTU())
+-		a.setCWND(a.MTU())
++		if a.bbrEnabled {
++			// Fork: BBR keeps its window across RTO; the T3 retransmission
++			// logic below still runs.
++		} else {
++			if a.cubicEnabled {
++				// Fork: start a fresh CUBIC epoch before the window collapses.
++				a.cubicOnLoss()
++			}
++			a.ssthresh = max32(a.CWND()/2, 4*a.MTU())
++			a.setCWND(a.MTU())
 +		}
- 		a.ssthresh = max32(a.CWND()/2, 4*a.MTU())
- 		a.setCWND(a.MTU())
  		a.log.Tracef("[%s] updated cwnd=%d ssthresh=%d inflight=%d (RTO)",
-@@ -5529,3 +5599,143 @@
+ 			a.name, a.CWND(), a.ssthresh, a.inflightQueue.getNumBytes())
+ 		// If not in Fast Recovery, enter Fast Recovery and mark the highest outstanding TSN as the Fast Recovery exit point.
+@@ -5529,3 +5639,334 @@
  
  	return init.marshal()
  }
@@ -221,6 +274,12 @@
 +// the maximum rate congestion control allows anyway. Zero means "no RTT
 +// sample yet" and disables pacing for that pass. The caller holds the lock.
 +func (a *Association) paceRateLocked() float64 {
++	if a.bbrEnabled {
++		if bw := a.bbrBwEstimate(); bw > 0 {
++			return bw * a.bbrPacingGain
++		}
++		// Before the first rate sample: fall through to cwnd/SRTT.
++	}
 +	srttMs := a.SRTT()
 +	if srttMs <= 0 {
 +		return 0
@@ -296,4 +355,189 @@
 +		a.paceTimer.Stop()
 +	}
 +	a.paceTimer = time.AfterFunc(delay, a.awakeWriteLoop)
++}
++
++// ---- Fork: BBRv1-lite congestion control (SCTP_BBR=1) ----
++//
++// A simplified BBRv1 (draft-cardwell-iccrg-bbr-congestion-control): a
++// rate-based model in which the congestion window targets cwndGain x BDP
++// (estimated bandwidth x minRTT) and *loss never shrinks the window* --
++// fast retransmission and T3 retransmission keep running, only the
++// window-cutting is disabled. Pacing is mandatory (rate = bw x pacingGain)
++// and is provided by the existing token bucket.
++//
++// Deviations from canonical BBRv1 (deliberate, see experiments/README.md):
++//   - rate samples are interval-based (bytes acked over spans of at least
++//     half an RTT), not per-packet delivery-rate samples, so the max filter
++//     is coarser and can overestimate during probe rounds;
++//   - minRTT is the min of recent SRTT samples (a smoothed proxy), kept
++//     fresh continuously instead of a PROBE_RTT draining phase;
++//   - the control loop fires from the cumulative-ack hook and rounds
++//     advance on an SRTT clock;
++//   - PROBE_BW pacing-gain cycle: [1.25, 0.75, 1, 1, 1, 1, 1, 1].
++
++const (
++	bbrBwLen   = 10 // delivery-rate samples in the max filter (~10 RTT)
++	bbrSrttLen = 12 // SRTT samples for the minRTT proxy
++
++	bbrStartupPacingGain = 2.886 // 2/ln(2): ~double the rate each round
++	bbrDrainPacingGain   = 0.75
++	bbrDrainRounds       = 2
++	bbrStartupExitRounds = 30  // hard cap on STARTUP
++	bbrCwndGain          = 2.0 // canonical BBRv1 cwnd gain
++)
++
++const (
++	bbrStateStartup = 0
++	bbrStateDrain   = 1
++	bbrStateProbeBW = 2
++)
++
++var bbrProbeCycle = [8]float64{1.25, 0.75, 1, 1, 1, 1, 1, 1}
++
++// bbrMinRTTMs returns the minRTT proxy: the minimum of recent SRTT
++// samples, falling back to the current SRTT. The caller holds the lock.
++func (a *Association) bbrMinRTTMs() float64 {
++	best := 0.0
++	for i := 0; i < bbrSrttLen; i++ {
++		v := a.bbrSrttRing[i]
++		if v > 0 && (best == 0 || v < best) {
++			best = v
++		}
++	}
++	if best > 0 {
++		return best
++	}
++
++	return a.SRTT()
++}
++
++// bbrBwEstimate returns the windowed-max delivery rate in bytes/sec, or 0
++// when no sample has been taken yet. The caller holds the lock.
++func (a *Association) bbrBwEstimate() float64 {
++	best := 0.0
++	for i := 0; i < bbrBwLen; i++ {
++		if a.bbrBwRing[i] > best {
++			best = a.bbrBwRing[i]
++		}
++	}
++
++	return best
++}
++
++// bbrRecordRate adds a delivery-rate sample to the max filter.
++// The caller holds the lock.
++func (a *Association) bbrRecordRate(rate float64) {
++	if rate <= 0 {
++		return
++	}
++	a.bbrBwRing[a.bbrBwIdx%bbrBwLen] = rate
++	a.bbrBwIdx++
++}
++
++// bbrStartupPlateau reports whether the three most recent rate samples
++// grew by less than 25 percent (the canonical STARTUP exit condition).
++// The caller holds the lock.
++func (a *Association) bbrStartupPlateau() bool {
++	n := a.bbrBwIdx
++	if n < 3 {
++		return false
++	}
++	oldest := a.bbrBwRing[(n-3)%bbrBwLen]
++	newest := a.bbrBwRing[(n-1)%bbrBwLen]
++
++	return oldest > 0 && newest <= oldest*1.25
++}
++
++// bbrRoundElapsed reports whether the current pacing-gain round is over.
++// The caller holds the lock.
++func (a *Association) bbrRoundElapsed(now time.Time) bool {
++	round := time.Duration(a.bbrMinRTTMs() * float64(time.Millisecond))
++	if round < 20*time.Millisecond {
++		round = 20 * time.Millisecond
++	}
++
++	return !a.bbrRoundT.IsZero() && now.Sub(a.bbrRoundT) >= round
++}
++
++// bbrAdvanceState moves the state machine one round forward.
++// The caller holds the lock.
++func (a *Association) bbrAdvanceState() {
++	a.bbrRounds++
++	switch a.bbrState {
++	case bbrStateStartup:
++		if a.bbrStartupPlateau() || a.bbrRounds >= bbrStartupExitRounds {
++			a.bbrState = bbrStateDrain
++			a.bbrRounds = 0
++			a.bbrPacingGain = bbrDrainPacingGain
++		}
++	case bbrStateDrain:
++		if a.bbrRounds >= bbrDrainRounds {
++			a.bbrState = bbrStateProbeBW
++			a.bbrRounds = 0
++			a.bbrCycleIdx = 0
++			a.bbrPacingGain = bbrProbeCycle[0]
++		}
++	case bbrStateProbeBW:
++		a.bbrCycleIdx = (a.bbrCycleIdx + 1) % len(bbrProbeCycle)
++		a.bbrPacingGain = bbrProbeCycle[a.bbrCycleIdx]
++	}
++}
++
++// bbrApplyWindow sets cwnd = max(4xMTU, cwndGain x bw x minRTT), capped by
++// the receive window so a runaway estimate cannot inflate the window.
++// The caller holds the lock.
++func (a *Association) bbrApplyWindow() {
++	bw := a.bbrBwEstimate()
++	rttMs := a.bbrMinRTTMs()
++	if bw <= 0 || rttMs <= 0 {
++		return
++	}
++	target := uint64(bw * (rttMs / 1000) * bbrCwndGain)
++	mtu := uint64(a.MTU())
++	if target < 4*mtu {
++		target = 4 * mtu
++	}
++	if rwnd := uint64(a.RWND()); rwnd > 4*mtu && target > rwnd {
++		target = rwnd
++	}
++	if target > 8<<20 { // hard cap, guards estimate blowups
++		target = 8 << 20
++	}
++	a.setCWND(uint32(target)) //nolint:gosec // capped at 8 MiB above
++}
++
++// bbrOnAck is the BBR control loop, driven by newly-acknowledged bytes from
++// the cumulative-ack hook. The caller holds the lock.
++func (a *Association) bbrOnAck(newlyAcked int, now time.Time) {
++	a.bbrSrttRing[a.bbrSrttIdx%bbrSrttLen] = a.SRTT()
++	a.bbrSrttIdx++
++	if newlyAcked > 0 {
++		a.bbrAckedSince += uint64(newlyAcked) //nolint:gosec // G115
++	}
++	// Rate samples only over spans of at least half an RTT.
++	span := time.Duration(a.bbrMinRTTMs() * float64(time.Millisecond) / 2)
++	if span < 2*time.Millisecond {
++		span = 2 * time.Millisecond
++	}
++	if a.bbrLastSample.IsZero() {
++		a.bbrLastSample = now
++		a.bbrRoundT = now
++
++		return
++	}
++	if now.Sub(a.bbrLastSample) >= span {
++		dt := now.Sub(a.bbrLastSample).Seconds()
++		a.bbrLastSample = now
++		if dt > 0 && a.bbrAckedSince > 0 {
++			a.bbrRecordRate(float64(a.bbrAckedSince) / dt)
++			a.bbrAckedSince = 0
++		}
++		a.bbrApplyWindow()
++	}
++	if a.bbrRoundElapsed(now) {
++		a.bbrRoundT = now
++		a.bbrAdvanceState()
++		a.bbrApplyWindow()
++	}
 +}
